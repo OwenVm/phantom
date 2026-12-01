@@ -17,8 +17,8 @@ module testptmass
 ! :Dependencies: HIIRegion, apr, boundary, centreofmass, checksetup,
 !   cons2prim, deriv, dim, energies, eos, eos_HIIR, extern_binary,
 !   extern_gr, externalforces, gravwaveutils, infile_utils, io, kdtree,
-!   kernel, metric, metric_tools, mpiutils, neighkdtree, options, orbits,
-!   part, physcon, ptmass, ptmass_tree, random, setbinary, setdisc,
+!   kernel, metric, metric_tools, mpiutils, neighkdtree, omputils, options,
+!   orbits, part, physcon, ptmass, ptmass_tree, random, setbinary, setdisc,
 !   setorbit, setup_params, spherical, step_lf_global, stretchmap,
 !   subgroup, substepping, table_utils, testutils, timestep, timing, units,
 !   utils_subgroup
@@ -174,6 +174,8 @@ subroutine test_ptmass(ntests,npass,string)
     do itest=1,3
        call test_accretion(ntests,npass,itest)
     enddo
+    call test_ptmass_neigh(ntests,npass)
+    call test_fast_accretion(ntests,npass)
  endif
  !
  !  Test sink particle creation
@@ -1274,6 +1276,163 @@ end subroutine test_accretion
 
 !-----------------------------------------------------------------------
 !+
+!  Test the neighbour search in the tree of sink particles used
+!  for accretion when nptmass > nfastacc, against a direct search
+!+
+!-----------------------------------------------------------------------
+subroutine test_ptmass_neigh(ntests,npass)
+ use io,          only:id,master
+ use part,        only:nptmass,xyzmh_ptmass,ihacc
+ use ptmass_tree, only:build_ptmass_tree,ptmasskdtree,get_ptmass_neigh,nfastacc
+ use neighkdtree, only:listneigh
+ use dim,         only:maxptmass
+ use testutils,   only:checkval,update_test_scores
+ integer, intent(inout) :: ntests,npass
+ integer, parameter :: nquery = 1000
+ real,    parameter :: g = 1.2207440846057595 ! generates the R3 quasi-random sequence
+ real,    parameter :: a(3) = (/1./g,1./g**2,1./g**3/)
+ integer :: i,j,nneigh,nmissed,nstars,nfailed(2)
+ real    :: xyz(3),rsearch
+
+ if (id==master) write(*,"(/,a)") '--> testing neighbour search in the tree of sink particles'
+ !--sinks and search positions from a quasi-random sequence, without using
+ !  the state of the random number generator that other tests rely on
+ nptmass = min(2*nfastacc,maxptmass)
+ xyzmh_ptmass(:,1:nptmass) = 0.
+ do i=1,nptmass
+    xyzmh_ptmass(1:3,i) = mod(0.5 + i*a,1.) - 0.5
+    xyzmh_ptmass(4,i)   = 1.
+ enddo
+ call build_ptmass_tree(xyzmh_ptmass,nptmass,ptmasskdtree)
+
+ rsearch = 0.1
+ nmissed = 0
+ do j=1,nquery
+    xyz = mod(0.123 + j*a,1.) - 0.5
+    call get_ptmass_neigh(ptmasskdtree,xyz,rsearch,listneigh,nneigh)
+    do i=1,nptmass
+       if (sum((xyzmh_ptmass(1:3,i) - xyz)**2) < rsearch**2) then
+          if (.not.any(listneigh(1:nneigh)==i)) nmissed = nmissed + 1
+       endif
+    enddo
+ enddo
+ nfailed = 0
+ call checkval(nmissed,0,0,nfailed(1),'sinks missed by the tree search')
+ call update_test_scores(ntests,nfailed(1:1),npass)
+
+ !--every other sink is a star (small hacc), left out of the tree with hacc_min
+ do i=1,nptmass
+    xyzmh_ptmass(ihacc,i) = merge(1.,1.e-3,mod(i,2)==0)
+ enddo
+ call build_ptmass_tree(xyzmh_ptmass,nptmass,ptmasskdtree,hacc_min=0.5)
+ nmissed = 0
+ nstars  = 0
+ do j=1,nquery
+    xyz = mod(0.123 + j*a,1.) - 0.5
+    call get_ptmass_neigh(ptmasskdtree,xyz,rsearch,listneigh,nneigh)
+    nstars = nstars + count(xyzmh_ptmass(ihacc,listneigh(1:nneigh)) < 0.5)
+    do i=2,nptmass,2
+       if (sum((xyzmh_ptmass(1:3,i) - xyz)**2) < rsearch**2) then
+          if (.not.any(listneigh(1:nneigh)==i)) nmissed = nmissed + 1
+       endif
+    enddo
+ enddo
+ nfailed = 0
+ call checkval(nmissed,0,0,nfailed(1),'cores missed by the tree search')
+ call checkval(nstars,0,0,nfailed(2),'stars found by the tree search')
+ call update_test_scores(ntests,nfailed,npass)
+ xyzmh_ptmass(:,1:nptmass) = 0.
+ nptmass = 0
+
+end subroutine test_ptmass_neigh
+
+!-----------------------------------------------------------------------
+!+
+!  Test that the accretion through the tree of sink particles gives the
+!  same result as the direct loop over the sinks: same sink accreting
+!  (including when two sinks qualify) and same particles woken
+!+
+!-----------------------------------------------------------------------
+subroutine test_fast_accretion(ntests,npass)
+ use io,          only:id,master
+ use dim,         only:maxptmass
+ use part,        only:nptmass,xyzmh_ptmass,vxyz_ptmass,ihacc,ndptmass
+ use ptmass,      only:ptmass_accrete,icreate_sinks
+ use ptmass_tree, only:build_ptmass_tree,ptmasskdtree,get_ptmass_neigh,nfastacc
+ use kernel,      only:radkern
+ use testutils,   only:checkval,update_test_scores
+ integer, intent(inout) :: ntests,npass
+ integer, parameter :: ngas = 2000
+ integer(kind=1), parameter :: nbinmax = 5
+ real,    parameter :: g = 1.2207440846057595 ! generates the R3 quasi-random sequence
+ real,    parameter :: a(3) = (/1./g,1./g**2,1./g**3/)
+ real,    parameter :: hacc = 0.05, facc = 0.8
+ integer :: i,j,npair,nneigh,nfaild,nfailf,ndiff(3),nfailed(3),icreate_sinks_old
+ integer, allocatable :: listsink(:)
+ integer(kind=1) :: ibin_waked,ibin_wakef
+ real    :: xyz(3),hi,hid,hif
+ real, allocatable :: dptmassd(:,:),dptmassf(:,:)
+ logical :: accd,accf
+
+ if (id==master) write(*,"(/,a)") '--> testing accretion through the tree of sink particles against the direct loop'
+ icreate_sinks_old = icreate_sinks
+ icreate_sinks = 1
+ !--sinks in pairs (i,i+npair) whose accretion radii overlap, bound gas at rest
+ npair   = min(nfastacc,maxptmass/2)
+ nptmass = 2*npair
+ xyzmh_ptmass(:,1:nptmass) = 0.
+ vxyz_ptmass(:,1:nptmass)  = 0.
+ do i=1,npair
+    xyzmh_ptmass(1:3,i)       = mod(0.5 + i*a,1.) - 0.5
+    xyzmh_ptmass(1:3,i+npair) = xyzmh_ptmass(1:3,i) + 0.5*hacc
+ enddo
+ xyzmh_ptmass(4,1:nptmass)     = 1.e-3
+ xyzmh_ptmass(ihacc,1:nptmass) = hacc
+ call build_ptmass_tree(xyzmh_ptmass,nptmass,ptmasskdtree)
+ allocate(listsink(nptmass),dptmassd(ndptmass,nptmass),dptmassf(ndptmass,nptmass))
+
+ ndiff = 0
+ do j=1,ngas+npair
+    if (j <= npair) then
+       !--between the two sinks of a pair: both accrete it unconditionally
+       xyz = 0.5*(xyzmh_ptmass(1:3,j) + xyzmh_ptmass(1:3,j+npair))
+    else
+       xyz = mod(0.123 + j*a,1.) - 0.5
+    endif
+    hi  = hacc*(0.1 + mod(j*0.6180339887,1.)) ! from 0.1 to 1.1 hacc
+    !--direct loop over the sinks
+    hid = hi
+    ibin_waked = 0
+    dptmassd(:,1:nptmass) = 0.
+    call ptmass_accrete(1,nptmass,xyz(1),xyz(2),xyz(3),hid,0.,0.,0.,0.,0.,0.,1,1.e-8, &
+                        xyzmh_ptmass,vxyz_ptmass,accd,dptmassd,0.,facc,nbinmax,ibin_waked,nfaild)
+    !--sinks from the tree, with the search radius used in accretion
+    hif = hi
+    ibin_wakef = 0
+    dptmassf(:,1:nptmass) = 0.
+    call get_ptmass_neigh(ptmasskdtree,xyz,max(hacc,radkern*hi),listsink,nneigh)
+    call ptmass_accrete(1,nptmass,xyz(1),xyz(2),xyz(3),hif,0.,0.,0.,0.,0.,0.,1,1.e-8, &
+                        xyzmh_ptmass,vxyz_ptmass,accf,dptmassf,0.,facc,nbinmax,ibin_wakef,nfailf,&
+                        listsink,nneigh)
+    if (accd .neqv. accf) ndiff(1) = ndiff(1) + 1
+    if (any(dptmassd(:,1:nptmass) /= dptmassf(:,1:nptmass))) ndiff(2) = ndiff(2) + 1
+    if (ibin_waked /= ibin_wakef) ndiff(3) = ndiff(3) + 1
+ enddo
+ nfailed = 0
+ call checkval(ndiff(1),0,0,nfailed(1),'same particles accreted')
+ call checkval(ndiff(2),0,0,nfailed(2),'same sinks accreting')
+ call checkval(ndiff(3),0,0,nfailed(3),'same particles woken')
+ call update_test_scores(ntests,nfailed,npass)
+
+ deallocate(listsink,dptmassd,dptmassf)
+ xyzmh_ptmass(:,1:nptmass) = 0.
+ nptmass = 0
+ icreate_sinks = icreate_sinks_old
+
+end subroutine test_fast_accretion
+
+!-----------------------------------------------------------------------
+!+
 !  Test sink particle creation
 !+
 !-----------------------------------------------------------------------
@@ -1790,8 +1949,14 @@ subroutine test_merger(ntests,npass)
 end subroutine test_merger
 
 subroutine test_HIIregion(ntests,npass)
+ use dim, only:maxvxyzu
+ use io,  only:iprint
  integer, intent(inout) :: ntests,npass
 
+ if (maxvxyzu < 4) then
+    write(iprint,*) '--> Skip HII tests: the HII region model needs the thermal energy'
+    return
+ endif
  call test_HII_eos(ntests,npass)
 
  call test_HII_exp(ntests,npass)
@@ -1800,93 +1965,102 @@ end subroutine test_HIIregion
 
 !-----------------------------------------------------------------------
 !+
-!  Test the two phase eos of the HII regions: the isothermal eos (ieos=21)
-!  mixed at the front and the two phase relaxation of the adiabatic model (icooling=10)
+!  Test the two phase model of the HII regions (ieos=21): isothermal phases,
+!  adiabatic gas at the front, and its relaxation to the phases in the step
 !+
 !-----------------------------------------------------------------------
 subroutine test_HII_eos(ntests,npass)
  use io,        only:id,master,iprint
- use eos,       only:gmw,gamma,polyk,init_eos
- use eos_HIIR,  only:get_eos_HIIR_iso,Tion,Tcold,muion,polykion,uIon
- use cooling_HIIR, only:init_cooling_HIIR,relax_HIIR,heated_u_HIIR,held_HIIR,Crelax
- use eos,       only:temperature_coef
+ use eos,       only:gmw,gamma,polyk,init_eos,temperature_coef,X_in,Z_in
+ use eos_HIIR,  only:get_eos_HIIR,init_eos_HIIR,Tion,Tcold,muion,polykion,uIon
+ use HIIRegion, only:relax_u_HIIR,heated_u_HIIR,is_ionised,Crelax
  use units,     only:set_units,unit_velocity
  use physcon,   only:pc,solarm,kboltz,mass_proton_cgs
  use testutils, only:checkval,update_test_scores
  integer, intent(inout) :: ntests,npass
- integer :: nfailed(17),ierr
- real    :: tempi,ponrhoi,spsoundi,ucold,u0,dudt,h,dt,trelax,Crelax0,muhalf,uhalf
- real    :: gmw0,gamma0,polyk0
+ integer :: nfailed(22),ierr,k,nadiab
+ real    :: tempi,ponrhoi,spsoundi,ucold,u0,h,dt,trelax,Crelax0,muhalf,uhalf
+ real    :: gmw0,gamma0,polyk0,X0,Z0,polykk
 
- if (id==master) write(iprint,"(/,a)") '--> testing HII region two phase equation of state'
+ if (id==master) write(iprint,"(/,a)") '--> testing HII region two phase model'
  nfailed(:) = 0
- gmw0 = gmw; gamma0 = gamma; polyk0 = polyk
+ gmw0 = gmw; gamma0 = gamma; polyk0 = polyk; Crelax0 = Crelax; X0 = X_in; Z0 = Z_in
  call set_units(dist=pc,mass=solarm,G=1.d0)
- gmw   = 1.
+ gmw   = 1.  ! neutral atomic hydrogen
+ X_in  = 1.
+ Z_in  = 0.
  gamma = 5./3.
  polyk = (kboltz*100.)/(gmw*mass_proton_cgs)/unit_velocity**2
  call init_eos(21,ierr)
+ call checkval(muion,0.5,epsilon(0.),nfailed(20),'eos: mu of ionised hydrogen')
+ ucold  = polyk/(gamma - 1.)
+ muhalf = 0.5*(muion + gmw)
+ uhalf  = 0.5*(Tion + Tcold)/(temperature_coef*muhalf*(gamma - 1.))
+ h      = 1.e-2
+ dt     = 1.e-6
 
- !-- ieos=21: neutral, ionised, half ionised front particle, temperature not set yet
- tempi = Tcold
- call get_eos_HIIR_iso(polyk,temperature_coef,gmw,tempi,ponrhoi,spsoundi)
- call checkval(ponrhoi,polyk,epsilon(0.),nfailed(1),'iso: P/rho of the cold phase')
+ !-- eos: isothermal phases, adiabatic half ionised front particle, gas below Tcold
+ call get_eos_HIIR(polyk,temperature_coef,gmw,gamma,ucold,tempi,ponrhoi,spsoundi)
+ call checkval(spsoundi,sqrt(polyk),epsilon(0.),nfailed(1),'eos: isothermal cold phase')
 
- tempi = Tion
- call get_eos_HIIR_iso(polyk,temperature_coef,muion,tempi,ponrhoi,spsoundi)
- call checkval(ponrhoi,polykion,epsilon(0.),nfailed(2),'iso: P/rho of the ionised phase')
+ call get_eos_HIIR(polyk,temperature_coef,muion,gamma,uIon,tempi,ponrhoi,spsoundi)
+ call checkval(ponrhoi,polykion,epsilon(0.),nfailed(2),'eos: isothermal ionised phase')
 
- tempi = 0.5*(Tion + Tcold)
- call get_eos_HIIR_iso(polyk,temperature_coef,gmw,tempi,ponrhoi,spsoundi)
- call checkval(ponrhoi,0.5*(polyk + polykion),1.e-14,nfailed(3),'iso: P/rho of a half ionised particle')
+ call get_eos_HIIR(polyk,temperature_coef,muhalf,gamma,uhalf,tempi,ponrhoi,spsoundi)
+ call checkval(spsoundi,sqrt(gamma*(gamma - 1.)*uhalf),1.e-14,nfailed(3),'eos: adiabatic front particle')
 
- tempi = -1.
- call get_eos_HIIR_iso(polyk,temperature_coef,gmw,tempi,ponrhoi,spsoundi)
- call checkval(ponrhoi,polyk,epsilon(0.),nfailed(4),'iso: unset temperature is cold')
+ call get_eos_HIIR(polyk,temperature_coef,gmw,gamma,0.5*ucold,tempi,ponrhoi,spsoundi)
+ call checkval(tempi,Tcold,epsilon(0.),nfailed(4),'eos: gas below Tcold is cold')
 
- !-- icooling=10: the front relaxes over Crelax*h/c_s, the ionised gas is held at uIon,
- !   the neutral gas away from the front is held in force (no du/dt)
- call init_cooling_HIIR(ierr)
- ucold   = polyk/(gamma - 1.)
- muhalf  = 0.5*(muion + gmw)
- uhalf   = 0.5*(Tion + Tcold)/(temperature_coef*muhalf*(gamma - 1.))
- h       = 1.e-2
- dt      = 1.e-6
- u0      = 100.*ucold
- call relax_HIIR(u0,h,muion,gamma,dt,dudt)
- call checkval(u0 + dt*dudt,uIon,1.e-14,nfailed(5),'relax: ionised gas held at uIon')
- call checkval(held_HIIR(muion,0.),.true.,nfailed(6),'held: ionised gas')
- call checkval(held_HIIR(gmw,0.),.true.,nfailed(7),'held: neutral gas away from the front')
- call checkval(held_HIIR(0.,0.),.true.,nfailed(8),'held: unset mu counts as neutral')
- call checkval(held_HIIR(gmw,2.),.false.,nfailed(9),'held: neutral gas of the front is free')
- call checkval(held_HIIR(muhalf,0.),.false.,nfailed(10),'held: partially ionised gas is free')
+ !-- ionised gas, counted as ionised neighbours to find the neutral gas of the front (force)
+ call checkval(is_ionised(gmw),.false.,nfailed(5),'front: neutral gas is not ionised')
+ call checkval(is_ionised(0.),.false.,nfailed(6),'front: unset mu is not ionised')
+ call checkval(is_ionised(muhalf),.true.,nfailed(7),'front: partially ionised gas')
+ call checkval(is_ionised(muion),.true.,nfailed(8),'front: fully ionised gas')
 
- Crelax0 = Crelax
- Crelax  = 2.
- u0      = 3.*uhalf
- trelax  = Crelax*h/sqrt(gamma*(gamma - 1.)*u0)  ! sound speed of the shocked gas
- call relax_HIIR(u0,h,muhalf,gamma,trelax,dudt)
- call checkval((u0 + trelax*dudt - uhalf)/(u0 - uhalf),exp(-1.),1.e-12,nfailed(11),&
+ !-- relaxation: the ionised gas at uIon, the front heated at once, the hot gas cools to its target
+ call checkval(relax_u_HIIR(100.*ucold,h,muion,dt),uIon,epsilon(0.),nfailed(9),'relax: ionised gas held at uIon')
+ call checkval(relax_u_HIIR(ucold,h,muhalf,dt),uhalf,1.e-14,nfailed(10),'relax: front particle heated at once')
+ call checkval(relax_u_HIIR(0.5*ucold,h,gmw,dt),ucold,epsilon(0.),nfailed(11),'relax: gas below its target set to it')
+
+ Crelax = 2.
+ u0     = 3.*uhalf
+ trelax = Crelax*h/sqrt(gamma*(gamma - 1.)*u0)  ! sound speed of the shocked gas
+ call checkval((relax_u_HIIR(u0,h,muhalf,trelax) - uhalf)/(u0 - uhalf),exp(-1.),1.e-12,nfailed(12),&
                'relax: shocked front decays over Crelax*h/cs')
 
- u0      = 3.*ucold
- trelax  = Crelax*h/sqrt(gamma*(gamma - 1.)*u0)
- call relax_HIIR(u0,h,gmw,gamma,trelax,dudt)
- call checkval((u0 + trelax*dudt - ucold)/(u0 - ucold),exp(-1.),1.e-12,nfailed(12),&
-               'relax: shocked neutral gas decays over Crelax*h/cs')
+ u0     = 3.*ucold
+ trelax = Crelax*h/sqrt(gamma*(gamma - 1.)*u0)
+ call checkval((relax_u_HIIR(u0,h,gmw,trelax) - ucold)/(u0 - ucold),exp(-1.),1.e-12,nfailed(13),&
+               'relax: hot neutral gas decays over Crelax*h/cs')
+ call checkval(relax_u_HIIR(u0,h,gmw,0.),u0,epsilon(0.),nfailed(14),'relax: nothing over a zero interval')
+ call checkval(relax_u_HIIR(ucold*(1. + 1.e-4),h,gmw,dt),ucold,epsilon(0.),nfailed(15),'relax: back in its phase')
 
- !-- half ionised front particle, still cold: heated by the star at once
- call relax_HIIR(ucold,h,muhalf,gamma,dt,dudt)
- call checkval(ucold + dt*dudt,uhalf,1.e-12,nfailed(13),'relax: front particle heated at once')
+ Crelax = 0.
+ call checkval(relax_u_HIIR(u0,h,gmw,dt),ucold,epsilon(0.),nfailed(16),'relax: Crelax=0 gives two isothermal phases')
 
- !-- thermal energy given to the forces in derivs
- call checkval(heated_u_HIIR(ucold,muion,gamma),uIon,epsilon(0.),nfailed(14),'heat: ionised gas at uIon')
- call checkval(heated_u_HIIR(0.5*ucold,gmw,gamma),ucold,1.e-14,nfailed(15),'heat: neutral gas at least at Tcold')
- call checkval(heated_u_HIIR(ucold,muhalf,gamma),uhalf,1.e-14,nfailed(16),'heat: front particle at its target')
- call checkval(heated_u_HIIR(2.*uhalf,muhalf,gamma),2.*uhalf,epsilon(0.),nfailed(17),'heat: shocked front kept')
+ !-- thermal energy given to the forces when a particle is ionised
+ call checkval(heated_u_HIIR(ucold,muion),uIon,epsilon(0.),nfailed(17),'heat: ionised gas at uIon')
+ call checkval(heated_u_HIIR(ucold,muhalf),uhalf,1.e-14,nfailed(18),'heat: front particle at its target')
+ call checkval(heated_u_HIIR(2.*uhalf,muhalf),2.*uhalf,epsilon(0.),nfailed(19),'heat: shocked front kept')
 
- Crelax  = Crelax0
- gmw = gmw0; gamma = gamma0; polyk = polyk0
+ !-- neutral gas held at its target is cold whatever the rounding of the target
+ nadiab = 0
+ do k=1,1000
+    polykk = polyk*(1. + 1.e-3*k)
+    call init_eos_HIIR(gamma,polykk,gmw,temperature_coef,X_in,Z_in,ierr)
+    call get_eos_HIIR(polykk,temperature_coef,gmw,gamma,heated_u_HIIR(0.,gmw),tempi,ponrhoi,spsoundi)
+    if (spsoundi /= sqrt(polykk)) nadiab = nadiab + 1
+ enddo
+ call checkval(nadiab,0,0,nfailed(22),'eos: neutral gas at its target is isothermal')
+
+ !-- H+ and He+ in a solar mix X = 0.7, Z = 0: 1/mu = 2X + Y/2
+ gmw = 2.35
+ call init_eos_HIIR(gamma,polyk,gmw,temperature_coef,0.7,0.,ierr)
+ call checkval(muion,1./1.55,1.e-14,nfailed(21),'eos: mu of ionised H and He+')
+
+ Crelax = Crelax0
+ gmw = gmw0; gamma = gamma0; polyk = polyk0; X_in = X0; Z_in = Z0
 
  call update_test_scores(ntests,nfailed,npass)
 
@@ -1902,15 +2076,15 @@ subroutine test_HII_exp(ntests,npass)
  use io,             only:id,master,iprint
  use part,           only:nptmass,xyzmh_ptmass,vxyz_ptmass,npart,xyzh,vxyzu,&
                           init_part,irstrom,irateion,rho,eos_vars
- use eos,            only:ieos
- use units,          only:utime
- use physcon,        only:pi
+ use eos,            only:ieos,X_in,Z_in
+ use units,          only:utime,umass
+ use physcon,        only:pi,mass_proton_cgs
  use testutils,      only:checkval,update_test_scores
  use HIIRegion,      only:HII_feedback,ar,mH,iH2R,nside_H2R,rstrom_sec,initialize_H2R,sectors_on
  use mpiutils,       only:reduceall_mpi
  integer, intent(inout) :: ntests,npass
- integer          :: nfailed(12),itest,nion,ngas
- real             :: rstrommax,Rstrom,rho0,Rdense,rnorth,rsouth,psep
+ integer          :: nfailed(15),itest,nion,ngas
+ real             :: rstrommax,Rstrom,rho0,Rdense,rnorth,rsouth,psep,X0,Z0
  character(len=22) :: string
 
  if (periodic) then
@@ -1919,11 +2093,14 @@ subroutine test_HII_exp(ntests,npass)
  else
     write(iprint,*) '--> testing HII feedback. Compute Stromgrën radius in homogeneous sphere'
  endif
+ X0 = X_in; Z0 = Z_in
  call setup_HII_sphere(49.,rho0)
 
  psep = norm2(xyzh(1:3,1)-xyzh(1:3,2))
 
  nfailed(:) = 0
+ !-- ionised hydrogen: n_e = n_p = rho/m_p
+ call checkval(mH,real(mass_proton_cgs/umass),1.e-14,nfailed(15),'mass per recombining pair')
  do itest = 1,4
     !-- itest 3: bounded neighbours from scratch, itest 4: warm start from the radius of itest 3
     iH2R = min(itest,3)
@@ -1963,6 +2140,19 @@ subroutine test_HII_exp(ntests,npass)
  if (id==master) write(iprint,"(/,a)") '--> testing HII region feedback with 48 sectors'
  call HII_feedback(nptmass,npart,xyzh,xyzmh_ptmass,vxyz_ptmass,vxyzu,rho,eos_vars)
  call checkval(xyzmh_ptmass(irstrom,1),Rstrom,1.4e-2,nfailed(5),'mean sector radius')
+
+ !
+ !-- Nside=0: a single isotropic region, even with ~1200 hot particles that would
+ !   resolve the sectors (the second call checks that sectors are not switched on)
+ !
+ nside_H2R = 0
+ call initialize_H2R
+ xyzmh_ptmass(irstrom,1) = -1.
+ if (id==master) write(iprint,"(/,a)") '--> testing HII region feedback with Nside=0 (whole sphere)'
+ call HII_feedback(nptmass,npart,xyzh,xyzmh_ptmass,vxyz_ptmass,vxyzu,rho,eos_vars)
+ call HII_feedback(nptmass,npart,xyzh,xyzmh_ptmass,vxyz_ptmass,vxyzu,rho,eos_vars)
+ call checkval(sectors_on(1),.false.,nfailed(13),'Nside=0 stays isotropic')
+ call checkval(xyzmh_ptmass(irstrom,1),Rstrom,1.4e-2,nfailed(14),'Nside=0 radius')
 
  !
  !-- shadowing: rho doubled for z > 0, the particles staying where they are. The photons
@@ -2030,6 +2220,7 @@ subroutine test_HII_exp(ntests,npass)
  call init_part()
  iH2R = 0
  ieos = 2
+ X_in = X0; Z_in = Z0
 
 end subroutine test_HII_exp
 
@@ -2046,7 +2237,7 @@ subroutine bench_HIIregion()
  use io,             only:id,master,iprint,nprocs
  use part,           only:nptmass,xyzmh_ptmass,vxyz_ptmass,npart,xyzh,vxyzu,&
                           init_part,irstrom,irateion,rho,eos_vars
- use eos,            only:ieos
+ use eos,            only:ieos,X_in,Z_in
  use units,          only:utime
  use physcon,        only:pi
  use timing,         only:getused
@@ -2058,7 +2249,7 @@ subroutine bench_HIIregion()
  character(len=12), parameter :: label(nmeth) = &
     (/'KNN         ','ray tracing ','bounded     ','bounded warm'/)
  integer :: iq,imeth,nion(nq,nmeth)
- real    :: rho0,Rstrom(nq),rmeas(nq,nmeth),tmeth(nq,nmeth)
+ real    :: rho0,Rstrom(nq),rmeas(nq,nmeth),tmeth(nq,nmeth),X0,Z0
  real(kind=4) :: t1,t2
 
  if (periodic) then
@@ -2066,6 +2257,7 @@ subroutine bench_HIIregion()
     return
  endif
  if (id==master) write(iprint,"(/,a)") '--> benchmarking HII region methods in a homogeneous sphere'
+ X0 = X_in; Z0 = Z_in
  call setup_HII_sphere(logQ(1),rho0)
 
  nion  = 0
@@ -2122,6 +2314,7 @@ subroutine bench_HIIregion()
  call init_part()
  iH2R = 0
  ieos = 2
+ X_in = X0; Z_in = Z0
 
 end subroutine bench_HIIregion
 
@@ -2194,8 +2387,7 @@ end subroutine measure_HII_region
 subroutine setup_HII_sphere(logQ,rho0)
  use dim,            only:maxp,maxphase,maxvxyzu
  use io,             only:id,master,iverbose
- use eos_HIIR,       only:init_eos_HIIR
- use eos,            only:gmw,ieos,polyk,gamma,temperature_coef
+ use eos,            only:gmw,ieos,polyk,gamma,init_eos,X_in,Z_in
  use part,           only:nptmass,xyzmh_ptmass,vxyz_ptmass,npart,irstrom,xyzh,vxyzu,&
                           hfact,igas,npartoftype,fxyzu,massoftype,init_part,&
                           iphase,isetphase,irateion
@@ -2214,13 +2406,14 @@ subroutine setup_HII_sphere(logQ,rho0)
  real    :: totmass,psep,totvol,nx,rmin,rmax,temp
 
  call set_units(dist=pc,mass=solarm,G=1.d0)
- call init_eos_HIIR(gamma,polyk,gmw,temperature_coef,ierr)
  iverbose = 0
  !
  ! initialise arrays to zero
  !
  call init_part()
- gmw = 1.0
+ gmw  = 1.0  ! neutral atomic hydrogen
+ X_in = 1.
+ Z_in = 0.
 
  xyzmh_ptmass(1,:) = 1.e-8 ! to avoid having superimposed particles
  xyzmh_ptmass(2,:) = 0.
@@ -2235,7 +2428,7 @@ subroutine setup_HII_sphere(logQ,rho0)
  nHIIsources = 1
 
  hfact = 1.2
- gamma = 1.
+ gamma = 5./3.
  rmin  = 0.
  rmax  = 2.91*pc/udist
  ieos  = 21
@@ -2275,13 +2468,11 @@ subroutine setup_HII_sphere(logQ,rho0)
 
  xyzmh_ptmass(irstrom,1) = -1.
 
- polyk = (kboltz*temp)/(gmw*mass_proton_cgs)*((unit_velocity)**2)
+ polyk = (kboltz*temp)/(gmw*mass_proton_cgs)/unit_velocity**2
+ call init_eos(ieos,ierr)
  vxyzu(:,:) = 0.
  fxyzu(:,:) = 0.
- if (maxvxyzu >= 4) then
-    vxyzu(4,:) = polyk
-    ieos = 2
- endif
+ if (maxvxyzu >= 4) vxyzu(4,:) = polyk/(gamma - 1.)  ! cold phase
  call get_density_global(2)
 
 end subroutine setup_HII_sphere
