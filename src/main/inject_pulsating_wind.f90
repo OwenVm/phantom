@@ -19,7 +19,10 @@ module inject
 !   - mass_loss_end     : *end time for mass-loss calculation (periods)*
 !   - mass_loss_start   : *start time for mass-loss calculation (periods)*
 !   - min_mass_fraction : *minimum mass fraction per shell*
-!   - mode_file         : *file with the non-radial modes (columns: l m amplitude period phase)*
+!   - mode_file         : *file with the non-radial modes (columns: l m amplitude period phase [tau])*
+!   - mode_normalisation : *mode amplitude normalisation (0=orthonormal Ylm, 1=rms: A=1 has the rms of the radial term)*
+!   - mode_seed         : *random seed for the stochastic mode amplitudes*
+!   - mode_tau_periods  : *mode coherence time (mode periods) if not in mode_file (0=coherent)*
 !   - n_inject_period   : *period between reinjections (periods)*
 !   - n_profile_points  : *number of points in stellar profile*
 !   - nonradial_modes   : *non-radial pulsation modes from mode_file (0=off, 1=on)*
@@ -38,7 +41,7 @@ module inject
 !   - wss               : *radial/tangential spacing ratio*
 !
 ! :Dependencies: cooling_functions, cooling_solver, dim, dust_formation, eos,
-!   infile_utils, injectutils, io, part, physcon, ptmass_radiation,
+!   infile_utils, injectutils, io, part, physcon, ptmass_radiation, random,
 !   timestep, units, wind_pulsating
 !
  use io,      only:fatal
@@ -73,6 +76,9 @@ module inject
 
  integer            :: nonradial_modes = 0
  character(len=120) :: mode_file       = 'modes.dat'
+ integer            :: mode_normalisation = 0
+ real               :: mode_tau_periods   = 0.
+ integer            :: mode_seed          = 1
 
  integer, parameter :: max_modes = 100
  integer :: n_modes                     = 0
@@ -81,6 +87,8 @@ module inject
  real    :: mode_amplitudes(max_modes)  = 0.   ! amplitudes relative to the radial pulsation
  real    :: mode_period_days(max_modes) = 0.
  real    :: mode_phases(max_modes)      = 0.
+ real    :: mode_tau_days(max_modes)    = 0.
+ logical :: mode_tau_set(max_modes)     = .false.
 
  integer,          parameter :: wind_emitting_sink = 1
  real,             parameter :: pulsation_timestep = 0.02
@@ -100,6 +108,13 @@ module inject
  real, allocatable :: r_boundary_equilibrium(:)
  real    :: mode_omega(max_modes), mode_deltaR(max_modes), mode_velocity(max_modes)
  real, allocatable :: ylm_boundary(:,:)   ! Y_k(theta_i,phi_i) for each mode k and boundary particle i
+
+ ! stochastic mode coherence: A_k, B_k on a fixed time grid from t=0
+ real    :: mode_tau(max_modes)               ! coherence time (code units), <= 0 for coherent modes
+ integer :: istoch(max_modes)                 ! index of mode k in coh_ab, 0 for coherent modes
+ integer :: n_stoch = 0, n_coh = 0, seed1_coh, seed2_coh
+ real    :: dt_coh
+ real, allocatable :: coh_ab(:,:,:)            ! (A or B, stochastic mode, grid point 0:n_coh)
 
  real    :: reinject_period
  real    :: time_last_reinject  = 0.
@@ -143,6 +158,9 @@ subroutine set_default_options_inject(flag)
  use_file_mdot         = 0
  nonradial_modes       = 0
  mode_file             = 'modes.dat'
+ mode_normalisation    = 0
+ mode_tau_periods      = 0.
+ mode_seed             = 1
  n_modes               = 0
 
 end subroutine set_default_options_inject
@@ -161,7 +179,7 @@ subroutine init_inject(ierr)
  use injectutils,    only:get_neighb_distance,seed_random
  use wind_pulsating, only:setup_star,calc_stellar_profile,region_mass
  use dust_formation, only:calc_kappa_max
- use timestep,       only:dtmax
+ use timestep,       only:dtmax,tmax
  integer, intent(out) :: ierr
  integer, parameter :: max_shells_tmp = 2000
  real    :: tmp_dr(max_shells_tmp), tmp_r(max_shells_tmp)
@@ -209,13 +227,18 @@ subroutine init_inject(ierr)
     else
        mode_omega(k) = omega_pulsation
     endif
-    mode_deltaR(k)   = mode_amplitudes(k)*deltaR_osc
+    if (mode_normalisation == 1) then
+       mode_deltaR(k) = sqrt(4.*pi)*mode_amplitudes(k)*deltaR_osc
+    else
+       mode_deltaR(k) = mode_amplitudes(k)*deltaR_osc
+    endif
     mode_velocity(k) = mode_omega(k)*mode_deltaR(k)
  enddo
  shortest_period = pulsation_period
  do k = 1,n_modes
     if (mode_velocity(k) > 0.) shortest_period = min(shortest_period,2.*pi/mode_omega(k))
  enddo
+ call init_coherence(tmax)
 
  r_min = r_min_on_rstar*Rstar + deltaR_osc*sin(phi0)
  if (r_min <= 0.) call fatal(label,'r_min must be > 0')
@@ -336,7 +359,22 @@ subroutine init_inject(ierr)
  if (n_modes > 0) then
     print *, ''
     print *, 'Non-radial pulsation modes: ', n_modes, ' read from ', trim(mode_file)
+    if (mode_normalisation == 1) then
+       print *, ' Mode normalisation: rms (sqrt(4 pi) Y_lm, A=1 has the rms of the radial term)'
+    else
+       print *, ' Mode normalisation: orthonormal Y_lm'
+    endif
     if (piston_velocity <= 0.) print *, ' WARNING: piston_velocity = 0, so all non-radial modes have zero amplitude'
+    do k = 1,n_modes
+       if (mode_tau(k) > 0.) then
+          print "(a,i3,a,es10.3,a,es10.3,a)", '  mode ',k,': coherence time tau = ',mode_tau(k)*utime/days, &
+                ' d = ',mode_tau(k)*mode_omega(k)/(2.*pi),' periods'
+       else
+          print "(a,i3,a)", '  mode ',k,': coherent'
+       endif
+    enddo
+    if (n_stoch > 0) print "(a,i0,a,es10.3,a)", '  stochastic modes: seed = ',mode_seed, &
+                           ', grid spacing = ',dt_coh*utime/days,' d, A_k and B_k written to modes_coherence.dat'
     print *, ''
  endif
 
@@ -851,25 +889,154 @@ end subroutine get_radial_terms
 
 !----------------------------------------------------------------
 !+
-!  Per-mode time factors
+!  Per-mode time factors. For stochastic modes sin(w t + phi) is
+!  replaced by A sin(w t) + B cos(w t), with A and B interpolated
+!  linearly in time, so that cterm = d(sterm)/dt also holds for them
 !+
 !----------------------------------------------------------------
 subroutine get_mode_terms(time,sterm,cterm)
  real, intent(in)  :: time
  real, intent(out) :: sterm(max_modes),cterm(max_modes)
- integer :: k
- real    :: phase_k,f,dfdt
+ integer :: k,j
+ real    :: phase_k,f,dfdt,x,w,a,b,adot,bdot,s,c
 
  sterm = 0.
  cterm = 0.
  call get_amplitude_ramp(time,f,dfdt)
+ j = 0
+ w = 0.
+ if (n_stoch > 0) then
+    if (time >= n_coh*dt_coh) call extend_coherence(time)
+    x = max(time,0.)/dt_coh
+    j = min(int(x),n_coh-1)
+    w = x - j
+ endif
  do k = 1,n_modes
-    phase_k  = mode_omega(k)*time + mode_phases(k)
-    sterm(k) = f*mode_deltaR(k)*sin(phase_k)
-    cterm(k) = f*mode_velocity(k)*cos(phase_k) + dfdt*mode_deltaR(k)*sin(phase_k)
+    if (istoch(k) == 0) then
+       phase_k  = mode_omega(k)*time + mode_phases(k)
+       sterm(k) = f*mode_deltaR(k)*sin(phase_k)
+       cterm(k) = f*mode_velocity(k)*cos(phase_k) + dfdt*mode_deltaR(k)*sin(phase_k)
+    else
+       a    = (1. - w)*coh_ab(1,istoch(k),j) + w*coh_ab(1,istoch(k),j+1)
+       b    = (1. - w)*coh_ab(2,istoch(k),j) + w*coh_ab(2,istoch(k),j+1)
+       adot = (coh_ab(1,istoch(k),j+1) - coh_ab(1,istoch(k),j))/dt_coh
+       bdot = (coh_ab(2,istoch(k),j+1) - coh_ab(2,istoch(k),j))/dt_coh
+       s    = sin(mode_omega(k)*time)
+       c    = cos(mode_omega(k)*time)
+       sterm(k) = f*mode_deltaR(k)*(a*s + b*c)
+       cterm(k) = f*mode_velocity(k)*(a*c - b*s) + f*mode_deltaR(k)*(adot*s + bdot*c) &
+                + dfdt*mode_deltaR(k)*(a*s + b*c)
+    endif
  enddo
 
 end subroutine get_mode_terms
+
+!----------------------------------------------------------------
+!+
+!  Set the coherence time of each mode and generate A_k, B_k for the
+!  stochastic modes (tau_k > 0) from t=0 to beyond tmax_in. The grid
+!  spacing depends only on the mode periods and coherence times.
+!  Starts from the coherent values A = cos(phi_k), B = sin(phi_k).
+!+
+!----------------------------------------------------------------
+subroutine init_coherence(tmax_in)
+ use physcon, only:days
+ use units,   only:utime
+ real, intent(in) :: tmax_in
+ integer :: k
+ real    :: period_k
+
+ n_stoch  = 0
+ istoch   = 0
+ mode_tau = 0.
+ dt_coh   = huge(dt_coh)
+ do k = 1,n_modes
+    period_k = 2.*pi/mode_omega(k)
+    if (mode_tau_set(k)) then
+       mode_tau(k) = mode_tau_days(k)*days/utime
+    else
+       mode_tau(k) = mode_tau_periods*period_k
+    endif
+    if (mode_tau(k) > 0.) then
+       n_stoch   = n_stoch + 1
+       istoch(k) = n_stoch
+       dt_coh    = min(dt_coh,min(period_k,mode_tau(k))/50.)
+    endif
+ enddo
+ if (allocated(coh_ab)) deallocate(coh_ab)
+ n_coh = 0
+ if (n_stoch == 0) return
+
+ allocate(coh_ab(2,n_stoch,0:0))
+ do k = 1,n_modes
+    if (istoch(k) == 0) cycle
+    coh_ab(1,istoch(k),0) = cos(mode_phases(k))
+    coh_ab(2,istoch(k),0) = sin(mode_phases(k))
+ enddo
+ seed1_coh = mode_seed
+ seed2_coh = 123456789   ! as in ran2
+ call extend_coherence(tmax_in)
+
+end subroutine init_coherence
+
+!----------------------------------------------------------------
+!+
+!  Extend A_k, B_k (Ornstein-Uhlenbeck processes with <A^2+B^2> = 1)
+!  sequentially to beyond t_need, using the exact update over dt:
+!
+!    A_{n+1} = A_n exp(-dt/tau) + sqrt((1 - exp(-2 dt/tau))/2) xi
+!
+!  with xi ~ N(0,1) from the ran2 generator (Box-Muller); per grid
+!  step and mode, A then B. The generator state is kept, so extending
+!  later gives the same values as generating further at once: the
+!  series is identical on all MPI ranks and after a restart.
+!+
+!----------------------------------------------------------------
+subroutine extend_coherence(t_need)
+ use random,  only:get_random
+ use io,      only:id,master
+ use physcon, only:days
+ use units,   only:utime
+ real, intent(in) :: t_need
+ real, allocatable :: tmp(:,:,:)
+ integer :: n_old,j,k,ks,iunit
+ real    :: decay(max_modes),kick(max_modes),rr,u2
+
+ n_old = n_coh
+ n_coh = max(ceiling(1.1*max(t_need,0.)/dt_coh) + 10, n_old + 1)
+ allocate(tmp(2,n_stoch,0:n_coh))
+ tmp(:,:,0:n_old) = coh_ab
+ call move_alloc(tmp,coh_ab)
+
+ do k = 1,n_modes
+    if (istoch(k) == 0) cycle
+    decay(istoch(k)) = exp(-dt_coh/mode_tau(k))
+    kick(istoch(k))  = sqrt(0.5*(1. - exp(-2.*dt_coh/mode_tau(k))))
+ enddo
+ do j = n_old+1,n_coh
+    do ks = 1,n_stoch
+       rr = sqrt(-2.*log(get_random(seed1_coh,seed2_coh)))
+       u2 = get_random(seed1_coh,seed2_coh)
+       coh_ab(1,ks,j) = coh_ab(1,ks,j-1)*decay(ks) + kick(ks)*rr*cos(2.*pi*u2)
+       coh_ab(2,ks,j) = coh_ab(2,ks,j-1)*decay(ks) + kick(ks)*rr*sin(2.*pi*u2)
+    enddo
+ enddo
+
+ if (id /= master) return
+ if (n_old == 0) then
+    open(newunit=iunit,file='modes_coherence.dat',status='replace',action='write')
+    write(iunit,"(a,100(1x,i0))") '# t [d], then A_k B_k for the stochastic modes k =', &
+                                  pack([(k,k=1,n_modes)],istoch(1:n_modes) > 0)
+    write(iunit,"(201(es23.15,1x))") 0.,coh_ab(:,:,0)
+ else
+    open(newunit=iunit,file='modes_coherence.dat',status='old',position='append',action='write')
+ endif
+ do j = n_old+1,n_coh
+    write(iunit,"(201(es23.15,1x))") j*dt_coh*utime/days,coh_ab(:,:,j)
+ enddo
+ close(iunit)
+
+end subroutine extend_coherence
 
 !----------------------------------------------------------------
 !+
@@ -1095,7 +1262,8 @@ subroutine read_mode_file(filename,nerr)
  character(len=256) :: line
  character(len=16)  :: extra
  integer :: iunit,ierr,iline,ic,l,m,nerr_in
- real    :: amp,period,phase
+ real    :: amp,period,phase,tau
+ logical :: tau_set
 
  nerr_in = nerr
  n_modes = 0
@@ -1121,10 +1289,21 @@ subroutine read_mode_file(filename,nerr)
        cycle
     endif
     read(line,*,iostat=ierr) l,m,amp,period,phase,extra
-    if (ierr == 0) then
-       print "(a,i0,a)", ' ERROR: '//trim(filename)//' line ',iline,': more than 5 columns'
-       nerr = nerr + 1
-       cycle
+    tau_set = (ierr == 0)
+    tau     = 0.
+    if (tau_set) then
+       read(line,*,iostat=ierr) l,m,amp,period,phase,tau,extra
+       if (ierr == 0) then
+          print "(a,i0,a)", ' ERROR: '//trim(filename)//' line ',iline,': more than 6 columns'
+          nerr = nerr + 1
+          cycle
+       endif
+       read(line,*,iostat=ierr) l,m,amp,period,phase,tau
+       if (ierr /= 0) then
+          print "(a,i0,a)", ' ERROR: '//trim(filename)//' line ',iline,': cannot read column 6 (tau)'
+          nerr = nerr + 1
+          cycle
+       endif
     endif
     if (l < 0 .or. abs(m) > l) then
        print "(a,i0,a,i0,a,i0,a)", ' ERROR: '//trim(filename)//' line ',iline,': l=',l,', m=',m,'; need l >= 0 and |m| <= l'
@@ -1147,6 +1326,8 @@ subroutine read_mode_file(filename,nerr)
     mode_amplitudes(n_modes)  = amp
     mode_period_days(n_modes) = period
     mode_phases(n_modes)      = phase
+    mode_tau_days(n_modes)    = tau
+    mode_tau_set(n_modes)     = tau_set
  enddo
  close(iunit)
  if (n_modes == 0 .and. nerr == nerr_in) then
@@ -1187,7 +1368,12 @@ subroutine write_options_inject(iunit)
  call write_inopt(verbose,               'verbose',           'enable verbose output (0=off, 1=on)',iunit)
  call write_inopt(nonradial_modes,       'nonradial_modes',   'non-radial pulsation modes from mode_file (0=off, 1=on)',iunit)
  if (nonradial_modes == 1) call write_inopt(mode_file,'mode_file', &
-                                            'file with the modes (columns: l m amplitude period phase)',iunit)
+                                            'file with the modes (columns: l m amplitude period phase [tau])',iunit)
+ if (nonradial_modes == 1) call write_inopt(mode_normalisation,'mode_normalisation', &
+    'mode amplitude normalisation (0=orthonormal Ylm, 1=rms: A=1 has the rms of the radial term)',iunit)
+ if (nonradial_modes == 1) call write_inopt(mode_tau_periods,'mode_tau_periods', &
+    'mode coherence time (mode periods) if not in mode_file (0=coherent)',iunit)
+ if (nonradial_modes == 1) call write_inopt(mode_seed,'mode_seed','random seed for the stochastic mode amplitudes',iunit)
 
 end subroutine write_options_inject
 
@@ -1226,6 +1412,9 @@ subroutine read_options_inject(db,nerr)
  n_modes = 0
  if (nonradial_modes == 1) then
     call read_inopt(mode_file,'mode_file',db,errcount=nerr)
+    call read_inopt(mode_normalisation,'mode_normalisation',db,errcount=nerr,min=0,max=1,default=0)
+    call read_inopt(mode_tau_periods,'mode_tau_periods',db,errcount=nerr,min=0.,default=0.)
+    call read_inopt(mode_seed,'mode_seed',db,errcount=nerr,min=1,default=1)
     call read_mode_file(mode_file,nerr)
  endif
 
