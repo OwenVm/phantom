@@ -13,7 +13,7 @@ module inject
 ! :Owner: Owen Vermeulen
 !
 ! :Runtime parameters:
-!   - dumps_p_period    : *number of dumps per period (if save_period = 1)*
+!   - dumps_p_period    : *number of dumps per period, sets dtmax (0=off, use dtmax)*
 !   - iboundary_spheres : *number of boundary spheres (piston layers)*
 !   - iwind             : *wind type: 1=prescribed, 2=period from mass-radius relation*
 !   - mass_loss_end     : *end time for mass-loss calculation (periods)*
@@ -21,7 +21,6 @@ module inject
 !   - min_mass_fraction : *minimum mass fraction per shell*
 !   - mode_file         : *file with the non-radial modes (columns: l m amplitude period phase)*
 !   - n_inject_period   : *period between reinjections (periods)*
-!   - n_profile_points  : *number of points in stellar profile*
 !   - nonradial_modes   : *non-radial pulsation modes from mode_file (0=off, 1=on)*
 !   - phi0              : *initial phase offset (radians)*
 !   - piston_velocity   : *piston velocity amplitude (km/s)*
@@ -31,7 +30,6 @@ module inject
 !   - reinject_enabled  : *enable dynamic reinjection (0=off, 1=on)*
 !   - rho_inner         : *inner boundary density at r_min (cgs)*
 !   - rho_power         : *density profile exponent: rho ~ r^(-rho_power)*
-!   - save_period       : *wether to save dumps as fraction of period (0=off, 1=on)*
 !   - update_L          : *update luminosity with pulsation (0=off, 1=on)*
 !   - use_file_mdot     : *skip measurement phase (0=off, 1=on)*
 !   - verbose           : *enable verbose output (0=off, 1=on)*
@@ -50,6 +48,8 @@ module inject
            set_default_options_inject, update_injected_par
  private
 
+ integer, parameter :: n_profile_points = 10000
+
  integer :: iboundary_spheres     = 5
  real    :: min_mass_fraction     = 0.01
  real    :: rho_power_in          = 6.0
@@ -61,8 +61,7 @@ module inject
  real    :: phi0                  = -0.5*pi
  real    :: ramp_periods          = 0.0
  real    :: wss                   = 1.0
- integer :: save_period           = 0
- integer :: dumps_p_period        = 10
+ integer :: dumps_p_period        = 0
  integer :: reinject_enabled      = 1
  integer :: n_inject_period       = 40
  real    :: mass_loss_start       = 6.0
@@ -132,8 +131,7 @@ subroutine set_default_options_inject(flag)
  phi0                  = -0.5*pi
  ramp_periods          = 0.0
  wss                   = 1.0
- save_period           = 0
- dumps_p_period        = 10
+ dumps_p_period        = 0
  reinject_enabled      = 1
  n_inject_period       = 40
  mass_loss_start       = 6.0
@@ -170,7 +168,6 @@ subroutine init_inject(ierr)
  integer :: nshells, n_shell, n_tot, i, k, iunit
  integer :: n_particles_first              ! derived locally — no longer a module parameter
  logical :: file_exists
- integer :: n_profile_points      = 10000
 
  ierr = 0
  seed_random = -1  ! reset seed_random so the shell rotations are reproducible
@@ -220,7 +217,7 @@ subroutine init_inject(ierr)
  r_min = r_min_on_rstar*Rstar + deltaR_osc*sin(phi0)
  if (r_min <= 0.) call fatal(label,'r_min must be > 0')
 
- if (save_period == 1) then
+ if (dumps_p_period > 0) then
     dtmax = pulsation_period/dumps_p_period
     print*,'dtmax: ',dtmax
  endif
@@ -1176,8 +1173,7 @@ subroutine write_options_inject(iunit)
  call write_inopt(phi0,                  'phi0',              'initial phase offset (radians)',iunit)
  call write_inopt(ramp_periods,          'ramp_periods',      'periods to ramp up the pulsation amplitude (0=off)',iunit)
  call write_inopt(wss,                   'wss',               'radial/tangential spacing ratio (best = 1.0)',iunit)
- call write_inopt(save_period,           'save_period',       'wether to save dumps as fraction of period (0=off, 1=on)',iunit)
- call write_inopt(dumps_p_period,        'dumps_p_period',    'number of dumps per period (if save_period = 1)',iunit)
+ call write_inopt(dumps_p_period,        'dumps_p_period',    'number of dumps per period, sets dtmax (0=off, use dtmax)',iunit)
  call write_inopt(reinject_enabled,      'reinject_enabled',  'enable dynamic reinjection (0=off, 1=on)',iunit)
  call write_inopt(n_inject_period,       'n_inject_period',   'period between reinjections (periods)',iunit)
  call write_inopt(mass_loss_start,       'mass_loss_start',   'start time for mass-loss calculation (periods)',iunit)
@@ -1213,7 +1209,6 @@ subroutine read_options_inject(db,nerr)
  call read_inopt(phi0,                  'phi0',              db,errcount=nerr,min=-pi,max=pi)
  call read_inopt(ramp_periods,          'ramp_periods',      db,errcount=nerr,min=0.,default=0.)
  call read_inopt(wss,                   'wss',               db,errcount=nerr,min=epsilon(wss),max=10.)
- call read_inopt(save_period,           'save_period',       db,errcount=nerr,min=0,max=1)
  call read_inopt(dumps_p_period,        'dumps_p_period',    db,errcount=nerr,min=0)
  call read_inopt(reinject_enabled,      'reinject_enabled',  db,errcount=nerr,min=0,max=1)
  call read_inopt(n_inject_period,       'n_inject_period',   db,errcount=nerr,min=1)
