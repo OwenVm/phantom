@@ -109,12 +109,12 @@ module inject
  real    :: mode_omega(max_modes), mode_deltaR(max_modes), mode_velocity(max_modes)
  real, allocatable :: ylm_boundary(:,:)   ! Y_k(theta_i,phi_i) for each mode k and boundary particle i
 
- ! stochastic mode coherence: A_k, B_k on a fixed time grid from t=0
+ ! stochastic modes: mode signal x_k and its derivative on a fixed time grid from t=0
  real    :: mode_tau(max_modes)               ! coherence time (code units), <= 0 for coherent modes
- integer :: istoch(max_modes)                 ! index of mode k in coh_ab, 0 for coherent modes
+ integer :: istoch(max_modes)                 ! index of mode k in coh_xv, 0 for coherent modes
  integer :: n_stoch = 0, n_coh = 0, seed1_coh, seed2_coh
  real    :: dt_coh
- real, allocatable :: coh_ab(:,:,:)            ! (A or B, stochastic mode, grid point 0:n_coh)
+ real, allocatable :: coh_xv(:,:,:)            ! (x or xdot, stochastic mode, grid point 0:n_coh)
 
  real    :: reinject_period
  real    :: time_last_reinject  = 0.
@@ -374,7 +374,7 @@ subroutine init_inject(ierr)
        endif
     enddo
     if (n_stoch > 0) print "(a,i0,a,es10.3,a)", '  stochastic modes: seed = ',mode_seed, &
-                           ', grid spacing = ',dt_coh*utime/days,' d, A_k and B_k written to modes_coherence.dat'
+                           ', grid spacing = ',dt_coh*utime/days,' d, x_k written to modes_coherence.dat'
     print *, ''
  endif
 
@@ -890,15 +890,16 @@ end subroutine get_radial_terms
 !----------------------------------------------------------------
 !+
 !  Per-mode time factors. For stochastic modes sin(w t + phi) is
-!  replaced by A sin(w t) + B cos(w t), with A and B interpolated
-!  linearly in time, so that cterm = d(sterm)/dt also holds for them
+!  replaced by the mode signal x(t), a cubic Hermite interpolant of
+!  the stored x and xdot. X and Xd are continuous across grid nodes,
+!  and Xd = dX/dt, so that cterm = d(sterm)/dt also holds for them
 !+
 !----------------------------------------------------------------
 subroutine get_mode_terms(time,sterm,cterm)
  real, intent(in)  :: time
  real, intent(out) :: sterm(max_modes),cterm(max_modes)
  integer :: k,j
- real    :: phase_k,f,dfdt,x,w,a,b,adot,bdot,s,c
+ real    :: phase_k,f,dfdt,x,w,xx,xd
 
  sterm = 0.
  cterm = 0.
@@ -917,15 +918,9 @@ subroutine get_mode_terms(time,sterm,cterm)
        sterm(k) = f*mode_deltaR(k)*sin(phase_k)
        cterm(k) = f*mode_velocity(k)*cos(phase_k) + dfdt*mode_deltaR(k)*sin(phase_k)
     else
-       a    = (1. - w)*coh_ab(1,istoch(k),j) + w*coh_ab(1,istoch(k),j+1)
-       b    = (1. - w)*coh_ab(2,istoch(k),j) + w*coh_ab(2,istoch(k),j+1)
-       adot = (coh_ab(1,istoch(k),j+1) - coh_ab(1,istoch(k),j))/dt_coh
-       bdot = (coh_ab(2,istoch(k),j+1) - coh_ab(2,istoch(k),j))/dt_coh
-       s    = sin(mode_omega(k)*time)
-       c    = cos(mode_omega(k)*time)
-       sterm(k) = f*mode_deltaR(k)*(a*s + b*c)
-       cterm(k) = f*mode_velocity(k)*(a*c - b*s) + f*mode_deltaR(k)*(adot*s + bdot*c) &
-                + dfdt*mode_deltaR(k)*(a*s + b*c)
+       call hermite_interp(w,dt_coh,coh_xv(:,istoch(k),j),coh_xv(:,istoch(k),j+1),xx,xd)
+       sterm(k) = f*mode_deltaR(k)*xx
+       cterm(k) = f*mode_deltaR(k)*xd + dfdt*mode_deltaR(k)*xx
     endif
  enddo
 
@@ -933,10 +928,28 @@ end subroutine get_mode_terms
 
 !----------------------------------------------------------------
 !+
-!  Set the coherence time of each mode and generate A_k, B_k for the
-!  stochastic modes (tau_k > 0) from t=0 to beyond tmax_in. The grid
-!  spacing depends only on the mode periods and coherence times.
-!  Starts from the coherent values A = cos(phi_k), B = sin(phi_k).
+!  Cubic Hermite interpolation between (x,xdot) at s=0 (v0) and
+!  s=1 (v1), with s the fractional position in a step of length h:
+!  value xx and its time derivative xd
+!+
+!----------------------------------------------------------------
+pure subroutine hermite_interp(s,h,v0,v1,xx,xd)
+ real, intent(in)  :: s,h,v0(2),v1(2)
+ real, intent(out) :: xx,xd
+
+ xx = (2.*s**3 - 3.*s**2 + 1.)*v0(1) + (-2.*s**3 + 3.*s**2)*v1(1) &
+    + h*((s**3 - 2.*s**2 + s)*v0(2) + (s**3 - s**2)*v1(2))
+ xd = ((6.*s**2 - 6.*s)*v0(1) + (-6.*s**2 + 6.*s)*v1(1))/h &
+    + (3.*s**2 - 4.*s + 1.)*v0(2) + (3.*s**2 - 2.*s)*v1(2)
+
+end subroutine hermite_interp
+
+!----------------------------------------------------------------
+!+
+!  Set the coherence time of each mode and generate x_k, xdot_k for
+!  the stochastic modes (tau_k > 0) from t=0 to beyond tmax_in. The
+!  grid spacing depends only on the mode periods and coherence times.
+!  Starts from the coherent values x = sin(phi_k), xdot = w_k cos(phi_k).
 !+
 !----------------------------------------------------------------
 subroutine init_coherence(tmax_in)
@@ -963,15 +976,15 @@ subroutine init_coherence(tmax_in)
        dt_coh    = min(dt_coh,min(period_k,mode_tau(k))/50.)
     endif
  enddo
- if (allocated(coh_ab)) deallocate(coh_ab)
+ if (allocated(coh_xv)) deallocate(coh_xv)
  n_coh = 0
  if (n_stoch == 0) return
 
- allocate(coh_ab(2,n_stoch,0:0))
+ allocate(coh_xv(2,n_stoch,0:0))
  do k = 1,n_modes
     if (istoch(k) == 0) cycle
-    coh_ab(1,istoch(k),0) = cos(mode_phases(k))
-    coh_ab(2,istoch(k),0) = sin(mode_phases(k))
+    coh_xv(1,istoch(k),0) = sin(mode_phases(k))
+    coh_xv(2,istoch(k),0) = mode_omega(k)*cos(mode_phases(k))
  enddo
  seed1_coh = mode_seed
  seed2_coh = 123456789   ! as in ran2
@@ -981,13 +994,23 @@ end subroutine init_coherence
 
 !----------------------------------------------------------------
 !+
-!  Extend A_k, B_k (Ornstein-Uhlenbeck processes with <A^2+B^2> = 1)
-!  sequentially to beyond t_need, using the exact update over dt:
+!  Extend x_k, xdot_k sequentially to beyond t_need. Each stochastic
+!  mode is a damped oscillator driven by white noise:
 !
-!    A_{n+1} = A_n exp(-dt/tau) + sqrt((1 - exp(-2 dt/tau))/2) xi
+!    x'' + 2 eta x' + w0^2 x = F(t),  <F(t)F(t')> = D delta(t-t')
 !
-!  with xi ~ N(0,1) from the ran2 generator (Box-Muller); per grid
-!  step and mode, A then B. The generator state is kept, so extending
+!  with eta = 1/tau, wd = w_k, w0^2 = wd^2 + eta^2 and D = 2 eta w0^2,
+!  so that <x^2> = 1/2 and the power spectrum is a Lorentzian at wd
+!  with FWHM 1/(pi tau) in frequency. With z = (xdot + eta x) + i wd x,
+!  z' = mu z + F with mu = -eta + i wd, and the exact update over dt is
+!
+!    z_{n+1} = exp(mu dt) z_n + xi,
+!
+!  where xi is complex Gaussian with <|xi|^2> = D (1 - exp(-2 eta dt))/(2 eta)
+!  and <xi^2> = D (exp(2 mu dt) - 1)/(2 mu). Its real and imaginary
+!  parts are drawn by Cholesky from g1, g2 ~ N(0,1), from the ran2
+!  generator (Box-Muller); per grid step and mode, g1 then g2.
+!  The generator state is kept, so extending
 !  later gives the same values as generating further at once: the
 !  series is identical on all MPI ranks and after a restart.
 !+
@@ -1000,39 +1023,62 @@ subroutine extend_coherence(t_need)
  real, intent(in) :: t_need
  real, allocatable :: tmp(:,:,:)
  integer :: n_old,j,k,ks,iunit
- real    :: decay(max_modes),kick(max_modes),rr,u2
+ real    :: rr,u2,dd,pw,nr,ni,a2,b2,req,imq,cuu,cvv,cuv,zr,zi,zr_new,zi_new
+ real, dimension(max_modes) :: eta,wd,e1,c1,s1,l11,l21,l22
 
  n_old = n_coh
  n_coh = max(ceiling(1.1*max(t_need,0.)/dt_coh) + 10, n_old + 1)
  allocate(tmp(2,n_stoch,0:n_coh))
- tmp(:,:,0:n_old) = coh_ab
- call move_alloc(tmp,coh_ab)
+ tmp(:,:,0:n_old) = coh_xv
+ call move_alloc(tmp,coh_xv)
 
  do k = 1,n_modes
     if (istoch(k) == 0) cycle
-    decay(istoch(k)) = exp(-dt_coh/mode_tau(k))
-    kick(istoch(k))  = sqrt(0.5*(1. - exp(-2.*dt_coh/mode_tau(k))))
+    ks      = istoch(k)
+    eta(ks) = 1./mode_tau(k)
+    wd(ks)  = mode_omega(k)
+    dd      = 2.*eta(ks)*(wd(ks)**2 + eta(ks)**2)
+    e1(ks)  = exp(-eta(ks)*dt_coh)
+    c1(ks)  = cos(wd(ks)*dt_coh)
+    s1(ks)  = sin(wd(ks)*dt_coh)
+    pw      = (wd(ks)**2 + eta(ks)**2)*(1. - exp(-2.*eta(ks)*dt_coh))
+    nr      = exp(-2.*eta(ks)*dt_coh)*cos(2.*wd(ks)*dt_coh) - 1.
+    ni      = exp(-2.*eta(ks)*dt_coh)*sin(2.*wd(ks)*dt_coh)
+    a2      = -2.*eta(ks)
+    b2      = 2.*wd(ks)
+    req     = dd*(nr*a2 + ni*b2)/(a2**2 + b2**2)
+    imq     = dd*(ni*a2 - nr*b2)/(a2**2 + b2**2)
+    cuu     = 0.5*(pw + req)
+    cvv     = 0.5*(pw - req)
+    cuv     = 0.5*imq
+    l11(ks) = sqrt(cuu)
+    l21(ks) = cuv/l11(ks)
+    l22(ks) = sqrt(max(cvv - l21(ks)**2,0.))
  enddo
  do j = n_old+1,n_coh
     do ks = 1,n_stoch
        rr = sqrt(-2.*log(get_random(seed1_coh,seed2_coh)))
        u2 = get_random(seed1_coh,seed2_coh)
-       coh_ab(1,ks,j) = coh_ab(1,ks,j-1)*decay(ks) + kick(ks)*rr*cos(2.*pi*u2)
-       coh_ab(2,ks,j) = coh_ab(2,ks,j-1)*decay(ks) + kick(ks)*rr*sin(2.*pi*u2)
+       zr = coh_xv(2,ks,j-1) + eta(ks)*coh_xv(1,ks,j-1)
+       zi = wd(ks)*coh_xv(1,ks,j-1)
+       zr_new = e1(ks)*(c1(ks)*zr - s1(ks)*zi) + l11(ks)*rr*cos(2.*pi*u2)
+       zi_new = e1(ks)*(s1(ks)*zr + c1(ks)*zi) + l21(ks)*rr*cos(2.*pi*u2) + l22(ks)*rr*sin(2.*pi*u2)
+       coh_xv(1,ks,j) = zi_new/wd(ks)
+       coh_xv(2,ks,j) = zr_new - eta(ks)*coh_xv(1,ks,j)
     enddo
  enddo
 
  if (id /= master) return
  if (n_old == 0) then
     open(newunit=iunit,file='modes_coherence.dat',status='replace',action='write')
-    write(iunit,"(a,100(1x,i0))") '# t [d], then A_k B_k for the stochastic modes k =', &
+    write(iunit,"(a,100(1x,i0))") '# t [d], then x_k xdot_k/w_k for the stochastic modes k =', &
                                   pack([(k,k=1,n_modes)],istoch(1:n_modes) > 0)
-    write(iunit,"(201(es23.15,1x))") 0.,coh_ab(:,:,0)
+    write(iunit,"(201(es23.15,1x))") 0.,(coh_xv(1,ks,0),coh_xv(2,ks,0)/wd(ks),ks=1,n_stoch)
  else
     open(newunit=iunit,file='modes_coherence.dat',status='old',position='append',action='write')
  endif
  do j = n_old+1,n_coh
-    write(iunit,"(201(es23.15,1x))") j*dt_coh*utime/days,coh_ab(:,:,j)
+    write(iunit,"(201(es23.15,1x))") j*dt_coh*utime/days,(coh_xv(1,ks,j),coh_xv(2,ks,j)/wd(ks),ks=1,n_stoch)
  enddo
  close(iunit)
 
