@@ -156,7 +156,7 @@ subroutine init_inject(ierr)
  use cooling_solver, only:heat_inner
  use units,          only:utime,umass,udist,unit_velocity,unit_luminosity
  use part,           only:xyzmh_ptmass,massoftype,igas,iboundary,nptmass,iTeff,iReff,iLum,npartoftype
- use injectutils,    only:get_neighb_distance,seed_random
+ use injectutils,    only:get_neighb_distance
  use wind_pulsating, only:setup_star,calc_stellar_profile,region_mass
  use dust_formation, only:calc_kappa_max
  use timestep,       only:dtmax
@@ -170,7 +170,6 @@ subroutine init_inject(ierr)
  logical :: file_exists
 
  ierr = 0
- seed_random = -1  ! reset seed_random so the shell rotations are reproducible
  if (nptmass < 1) call fatal(label,'need at least one sink particle for central star')
 
  Mstar = xyzmh_ptmass(4,wind_emitting_sink)
@@ -362,7 +361,7 @@ subroutine build_inner_heating()
  use part,             only:xyzmh_ptmass,nptmass,maxeosvars,itemp
  use physcon,          only:au
  use units,            only:udist,unit_ergg,utime
- use ptmass_radiation, only:iget_tdust,get_dust_temperature_from_ptmass
+ use ptmass_radiation, only:iget_tdust,get_dust_temperature_from_ptmass,get_stellar_radius
  use io,               only:warning,fatal
  integer, parameter :: ngrid = 4000
  real    :: r_tab(ngrid),rate_tab(ngrid),T_tab(ngrid),mu_tab(ngrid),u_tab(ngrid)
@@ -374,6 +373,7 @@ subroutine build_inner_heating()
 
  if (.not.store_dust_temperature) call fatal(label,'heat_inner requires the dust temperature to be stored (e.g. ieos=5)')
  r_lo = stellar_1D(1,1)/udist
+ r_lo = max(r_lo,get_stellar_radius(xyzmh_ptmass(:,wind_emitting_sink)))
  r_hi = stellar_1D(1,size(stellar_1D,2))/udist
  if (iget_tdust == 3 .or. iget_tdust == 4) call warning(label, &
     'inner heating: optical depth taken as zero when evaluating Tdust (iget_tdust=3,4)')
