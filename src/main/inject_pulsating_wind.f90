@@ -19,10 +19,9 @@ module inject
 !   - mass_loss_end     : *end time for mass-loss calculation (periods)*
 !   - mass_loss_start   : *start time for mass-loss calculation (periods)*
 !   - min_mass_fraction : *minimum mass fraction per shell*
-!   - mode_file         : *file with the non-radial modes (columns: l m amplitude period phase [tau])*
+!   - mode_file         : *file with the non-radial modes (columns: l m amplitude period phase [tau (mode periods)])*
 !   - mode_normalisation : *mode amplitude normalisation (0=orthonormal Ylm, 1=rms: A=1 has the rms of the radial term)*
 !   - mode_seed         : *random seed for the stochastic mode amplitudes*
-!   - mode_tau_periods  : *mode coherence time (mode periods) if not in mode_file (0=coherent)*
 !   - n_inject_period   : *period between reinjections (periods)*
 !   - n_profile_points  : *number of points in stellar profile*
 !   - nonradial_modes   : *non-radial pulsation modes from mode_file (0=off, 1=on)*
@@ -77,7 +76,6 @@ module inject
  integer            :: nonradial_modes = 0
  character(len=120) :: mode_file       = 'modes.dat'
  integer            :: mode_normalisation = 0
- real               :: mode_tau_periods   = 0.
  integer            :: mode_seed          = 1
 
  integer, parameter :: max_modes = 100
@@ -87,8 +85,7 @@ module inject
  real    :: mode_amplitudes(max_modes)  = 0.   ! amplitudes relative to the radial pulsation
  real    :: mode_period_days(max_modes) = 0.
  real    :: mode_phases(max_modes)      = 0.
- real    :: mode_tau_days(max_modes)    = 0.
- logical :: mode_tau_set(max_modes)     = .false.
+ real    :: mode_tau_periods(max_modes) = 0.
 
  integer,          parameter :: wind_emitting_sink = 1
  real,             parameter :: pulsation_timestep = 0.02
@@ -159,7 +156,6 @@ subroutine set_default_options_inject(flag)
  nonradial_modes       = 0
  mode_file             = 'modes.dat'
  mode_normalisation    = 0
- mode_tau_periods      = 0.
  mode_seed             = 1
  n_modes               = 0
 
@@ -954,8 +950,6 @@ end subroutine hermite_interp
 !+
 !----------------------------------------------------------------
 subroutine init_coherence(tmax_in)
- use physcon, only:days
- use units,   only:utime
  real, intent(in) :: tmax_in
  integer :: k
  real    :: period_k
@@ -966,11 +960,7 @@ subroutine init_coherence(tmax_in)
  dt_coh   = huge(dt_coh)
  do k = 1,n_modes
     period_k = 2.*pi/mode_omega(k)
-    if (mode_tau_set(k)) then
-       mode_tau(k) = mode_tau_days(k)*days/utime
-    else
-       mode_tau(k) = mode_tau_periods*period_k
-    endif
+    mode_tau(k) = mode_tau_periods(k)*period_k
     if (mode_tau(k) > 0.) then
        n_stoch   = n_stoch + 1
        istoch(k) = n_stoch
@@ -1373,8 +1363,7 @@ subroutine read_mode_file(filename,nerr)
     mode_amplitudes(n_modes)  = amp
     mode_period_days(n_modes) = period
     mode_phases(n_modes)      = phase
-    mode_tau_days(n_modes)    = tau
-    mode_tau_set(n_modes)     = tau_set
+    mode_tau_periods(n_modes) = tau
  enddo
  close(iunit)
  if (n_modes == 0 .and. nerr == nerr_in) then
@@ -1415,11 +1404,9 @@ subroutine write_options_inject(iunit)
  call write_inopt(verbose,               'verbose',           'enable verbose output (0=off, 1=on)',iunit)
  call write_inopt(nonradial_modes,       'nonradial_modes',   'non-radial pulsation modes from mode_file (0=off, 1=on)',iunit)
  if (nonradial_modes == 1) call write_inopt(mode_file,'mode_file', &
-                                            'file with the modes (columns: l m amplitude period phase [tau])',iunit)
+                                            'file with the modes (columns: l m amplitude period phase [tau (mode periods)])',iunit)
  if (nonradial_modes == 1) call write_inopt(mode_normalisation,'mode_normalisation', &
     'mode amplitude normalisation (0=orthonormal Ylm, 1=rms: A=1 has the rms of the radial term)',iunit)
- if (nonradial_modes == 1) call write_inopt(mode_tau_periods,'mode_tau_periods', &
-    'mode coherence time (mode periods) if not in mode_file (0=coherent)',iunit)
  if (nonradial_modes == 1) call write_inopt(mode_seed,'mode_seed','random seed for the stochastic mode amplitudes',iunit)
 
 end subroutine write_options_inject
@@ -1460,7 +1447,6 @@ subroutine read_options_inject(db,nerr)
  if (nonradial_modes == 1) then
     call read_inopt(mode_file,'mode_file',db,errcount=nerr)
     call read_inopt(mode_normalisation,'mode_normalisation',db,errcount=nerr,min=0,max=1,default=0)
-    call read_inopt(mode_tau_periods,'mode_tau_periods',db,errcount=nerr,min=0.,default=0.)
     call read_inopt(mode_seed,'mode_seed',db,errcount=nerr,min=1,default=1)
     call read_mode_file(mode_file,nerr)
  endif
