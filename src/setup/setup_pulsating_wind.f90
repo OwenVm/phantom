@@ -18,6 +18,7 @@ module setup
 !   - mass_of_particles : *particle mass (Msun, overwritten anyway <>0)*
 !   - primary_Reff      : *primary star effective radius (au)*
 !   - primary_Teff      : *primary star effective temperature (K)*
+!   - primary_hsoft     : *primary star softening length (au, 0 = unsoftened)*
 !   - primary_lum       : *primary star luminosity (Lsun)*
 !   - primary_mass      : *primary star mass (Msun)*
 !   - primary_racc      : *primary star accretion radius (au)*
@@ -40,9 +41,9 @@ module setup
  real, public :: wind_gamma
  integer :: icompanion_star
  real :: semi_major_axis, semi_major_axis_au, eccentricity
- real :: primary_Teff, primary_lum_lsun, primary_mass_msun, primary_reff_au, primary_racc_au
+ real :: primary_Teff, primary_lum_lsun, primary_mass_msun, primary_reff_au, primary_racc_au, primary_hsoft_au
  real :: secondary_lum_lsun, secondary_mass_msun, secondary_reff_au, secondary_racc_au
- real :: primary_Reff,primary_lum,primary_mass,primary_racc
+ real :: primary_Reff,primary_lum,primary_mass,primary_racc,primary_hsoft
  real :: secondary_Reff,secondary_Teff,secondary_lum,secondary_mass,secondary_racc
  real :: default_particle_mass
 
@@ -65,6 +66,7 @@ subroutine set_default_parameters_wind()
  primary_mass_msun     = 1.5
  primary_Reff_au       = 1.2
  primary_racc_au       = 0.2
+ primary_hsoft_au      = 0.
  secondary_lum_lsun    = 0.
  secondary_mass_msun   = 1.0
  secondary_Reff_au     = 0.
@@ -79,7 +81,7 @@ end subroutine set_default_parameters_wind
 !+
 !----------------------------------------------------------------
 subroutine setpart(id,npart,npartoftype,xyzh,massoftype,vxyzu,polyk,gamma,hfact,time,fileprefix)
- use part,      only: xyzmh_ptmass, vxyz_ptmass, nptmass, igas, iTeff, iLum, iReff
+ use part,      only: xyzmh_ptmass, vxyz_ptmass, nptmass, igas, iTeff, iLum, iReff, ihsoft
  use physcon,   only: au, solarm, mass_proton_cgs, kboltz, solarl
  use units,     only: set_units,umass,udist,utime,unit_energ
  use inject ,   only: set_default_options_inject
@@ -203,6 +205,7 @@ subroutine setpart(id,npart,npartoftype,xyzh,massoftype,vxyzu,polyk,gamma,hfact,
     xyzmh_ptmass(iReff,1) = primary_Reff
     xyzmh_ptmass(iLum,1)  = primary_lum
  endif
+ xyzmh_ptmass(ihsoft,1) = primary_hsoft
 
  massoftype(igas) = default_particle_mass * (solarm / umass)
 
@@ -251,6 +254,7 @@ subroutine write_setupfile(filename)
 
  call write_inopt(primary_mass_msun,'primary_mass','primary star mass (Msun)',iunit)
  call write_inopt(primary_racc_au,'primary_racc','primary star accretion radius (au)',iunit)
+ call write_inopt(primary_hsoft_au,'primary_hsoft','primary star softening length (au, 0 = unsoftened)',iunit)
  call write_inopt(primary_lum_lsun,'primary_lum','primary star luminosity (Lsun)',iunit)
  call write_inopt(primary_Teff,'primary_Teff','primary star effective temperature (K)',iunit)
  call write_inopt(primary_Reff_au,'primary_Reff','primary star effective radius (au)',iunit)
@@ -307,6 +311,8 @@ subroutine read_setupfile(filename,ierr)
     print *,'ERROR: primary accretion radius not defined'
     nerr = nerr+1
  endif
+ call read_inopt(primary_hsoft_au,'primary_hsoft',db,min=0.,default=0.,errcount=nerr)
+ primary_hsoft = primary_hsoft_au * au / udist
 
  call read_inopt(icompanion_star,'icompanion_star',db,min=0,errcount=nerr)
  if (icompanion_star == 1) then
