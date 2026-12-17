@@ -269,6 +269,13 @@ module part
 !
  real, allocatable :: tau(:)
  real, allocatable :: tau_lucy(:)
+ real, allocatable :: column_density(:)
+ real, allocatable :: alpha_rad(:)
+!
+!--Cooling rate storage
+!
+ real, allocatable :: cool_rate(:)
+ character(len=*), parameter :: cool_rate_label = 'cool_rate'
 !
 !--Cooling rate storage
 !
@@ -568,6 +575,8 @@ subroutine allocate_part
  call allocate_array('nucleation', nucleation, n_nucleation, maxp_nucleation*inucleation)
  call allocate_array('tau', tau, maxp*itau_alloc)
  call allocate_array('tau_lucy', tau_lucy, maxp*itauL_alloc)
+ call allocate_array('column_density', column_density, maxp*icolumn_alloc)
+ call allocate_array('alpha_rad', alpha_rad, maxp*itau_alloc*itauL_alloc)
  if (use_krome) then
     call allocate_array('abundance', abundance, krome_nmols, maxp_krome)
  else
@@ -658,6 +667,8 @@ subroutine deallocate_part
  if (allocated(nucleation))   deallocate(nucleation)
  if (allocated(tau))          deallocate(tau)
  if (allocated(tau_lucy))     deallocate(tau_lucy)
+ if (allocated(column_density)) deallocate(column_density)
+ if (allocated(alpha_rad))    deallocate(alpha_rad)
  if (allocated(cool_rate))    deallocate(cool_rate)
  if (allocated(T_gas_cool))   deallocate(T_gas_cool)
  if (allocated(dust_temp))    deallocate(dust_temp)
@@ -1439,6 +1450,8 @@ subroutine copy_particle(src,dst,new_part)
  if (do_nucleation) nucleation(:,dst) = nucleation(:,src)
  if (itau_alloc == 1) tau(dst) = tau(src)
  if (itauL_alloc == 1) tau_lucy(dst) = tau_lucy(src)
+ if (itau_alloc == 1 .and. itauL_alloc == 1) alpha_rad(dst) = alpha_rad(src)
+ if (icolumn_alloc == 1) column_density(dst) = column_density(src)
  call copy_stamatellos_stores(src,dst)
 
  if (new_part) then
@@ -1545,6 +1558,8 @@ subroutine copy_particle_all(src,dst,new_part)
  if (do_nucleation) nucleation(:,dst) = nucleation(:,src)
  if (itau_alloc == 1) tau(dst) = tau(src)
  if (itauL_alloc == 1) tau_lucy(dst) = tau_lucy(src)
+ if (itau_alloc == 1 .and. itauL_alloc == 1) alpha_rad(dst) = alpha_rad(src)
+ if (icolumn_alloc == 1) column_density(dst) = column_density(src)
 
  if (use_krome) then
     T_gas_cool(dst)       = T_gas_cool(src)
@@ -1917,6 +1932,8 @@ subroutine fill_sendbuf(i,xtemp,nbuf)
     endif
     if (itau_alloc == 1)  call fill_buffer(xtemp, tau(i), nbuf)
     if (itauL_alloc == 1) call fill_buffer(xtemp, tau_lucy(i), nbuf)
+    if (itau_alloc == 1 .and. itauL_alloc == 1) call fill_buffer(xtemp, alpha_rad(i),nbuf)
+    if (icolumn_alloc == 1) call fill_buffer(xtemp, column_density(i),nbuf)
 
     if (maxgrav==maxp) then
        call fill_buffer(xtemp, poten(i),nbuf)
@@ -2031,6 +2048,8 @@ subroutine unfill_buffer(ipart,xbuf)
  endif
  if (itau_alloc == 1)  tau(ipart) = unfill_buf(xbuf, j)
  if (itauL_alloc == 1) tau_lucy(ipart) = unfill_buf(xbuf, j)
+ if (itau_alloc == 1 .and. itauL_alloc == 1) alpha_rad(ipart) = unfill_buf(xbuf,j)
+ if (icolumn_alloc == 1) column_density(ipart) = unfill_buf(xbuf,j)
  if (maxgrav==maxp) then
     poten(ipart)        = real(unfill_buf(xbuf,j),kind=kind(poten))
  endif

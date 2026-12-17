@@ -101,8 +101,33 @@ end subroutine initialise
 !+
 !----------------------------------------------------------------
 subroutine startrun(infile,logfile,evfile,dumpfile,noread)
- use dim,              only:maxp,maxalpha,nalpha,mpi,ind_timesteps,inject_parts,gr
- use io,               only:iprint,flush_warnings,fatal,id,master
+ use mpiutils,         only:reduceall_mpi,barrier_mpi,reduce_in_place_mpi
+ use dim,              only:maxp,maxalpha,maxvxyzu,maxptmass,maxdusttypes,itau_alloc,itauL_alloc,icolumn_alloc,&
+                            nalpha,mhd,mhd_nonideal,do_radiation,gravity,use_dust,mpi,do_nucleation,&
+                            use_dustgrowth,ind_timesteps,idumpfile,update_muGamma,use_apr,use_sinktree,gr,&
+                            maxpsph
+ use deriv,            only:derivs
+ use evwrite,          only:init_evfile,write_evfile,write_evlog
+ use energies,         only:compute_energies
+ use io,               only:idisk1,iprint,ievfile,error,iwritein,flush_warnings,&
+                            die,fatal,id,master,nprocs,real4,warning,iverbose
+ use externalforces,   only:externalforce,initialise_externalforces,update_externalforce,&
+                            externalforce_vdependent
+ use options,          only:iexternalforce,icooling,use_dustfrac,rhofinal1,rhofinal_cgs
+ use readwrite_infile, only:read_infile,write_infile
+ use readwrite_dumps,  only:read_dump,write_fulldump
+ use part,             only:npart,xyzh,vxyzu,fxyzu,fext,divcurlv,divcurlB,Bevol,dBevol,tau,tau_lucy,alpha_rad,column_density,&
+                            npartoftype,maxtypes,ndusttypes,alphaind,ntot,ndim,update_npartoftypetot,&
+                            maxphase,iphase,isetphase,iamtype,igas,idust,imu,igamma,massoftype, &
+                            nptmass,xyzmh_ptmass,vxyz_ptmass,fxyz_ptmass,dsdt_ptmass,fxyz_ptmass_sinksink,&
+                            epot_sinksink,get_ntypes,isdead_or_accreted,dustfrac,ddustevol,&
+                            nden_nimhd,dustevol,rhoh,gradh,apr_level,aprmassoftype,&
+                            Bevol,Bxyz,dustprop,filfac,ddustprop,ndustsmall,iboundary,eos_vars,dvdx, &
+                            n_group,n_ingroup,n_sing,nmatrix,group_info,bin_info,isionised,shortsinktree,&
+                            fxyz_ptmass_tree,isink,ipert
+ use part,             only:pxyzu,dens,metrics,rad,radprop,drad,ithick
+ use densityforce,     only:densityiterate
+ use linklist,         only:set_linklist
  use boundary_dyn,     only:dynamic_bdy,init_dynamic_bdy
  use centreofmass,     only:get_centreofmass,print_particle_extent
  use dynamic_dtmax,    only:get_dtmax_initial
@@ -698,25 +723,52 @@ subroutine initialise_sink_particle_forces(time,dtextforce,dtsinkgas,logfile,ier
     fxyz_ptmass = 0.
     fxyz_ptmass_sinksink = 0.
  endif
+ if (abs(time) <= tiny(0.)) then
+    !initialize nucleation array at the start of the run only
+    if (do_nucleation) call init_nucleation
+    !initialize optical depth array tau
+    if (itau_alloc == 1) tau = 0.
+    !initialize Lucy optical depth array tau_lucy
+    if (itauL_alloc == 1) tau_lucy = 2./3.
+    !initialize alpha radiation array alpha_rad
+    if (itau_alloc == 1 .and. itauL_alloc == 1) alpha_rad = 0.
+    !initialize column density array
+    if (icolumn_alloc == 1) column_density = 0.
+ endif
+ if (update_muGamma) then
+    eos_vars(igamma,:) = gamma
+    eos_vars(imu,:) = gmw
+    call set_abundances !to get mass_per_H
+ endif
+!
+!--inject particles at t=0, and get timestep constraint on this
+!
+#ifdef INJECT_PARTICLES
+ call init_inject(ierr)
+ if (ierr /= 0) call fatal('initial','error initialising particle injection')
+ !rename wind profile filename
+ inquire(file='wind_profile1D.dat',exist=iexist)
+ if (iexist) then
+    i = len(trim(dumpfile))
+    if (dumpfile(i-2:i) == 'tmp') then
+       file1D = dumpfile(1:i-9) // '1D.dat'
+    else
+       file1D = dumpfile(1:i-5) // '1D.dat'
+    endif
+    call rename('wind_profile1D.dat',trim(file1D))
+ endif
+ npart_old = npart
+ call inject_particles(time,0.,xyzh,vxyzu,xyzmh_ptmass,vxyz_ptmass,&
+                       npart,npart_old,npartoftype,dtinject)
+ call update_injected_particles(npart_old,npart,istepfrac,nbinmax,time,dtmax,dt,dtinject)
+#endif
 
-end subroutine initialise_sink_particle_forces
-
-!----------------------------------------------------------------
-!+
-!  Setup initial derivatives calculation
-!+
-!----------------------------------------------------------------
-subroutine get_derivs_initial(time,dumpfile,ntot,dtnew_first,ierr)
- use dim,              only:maxalpha,maxp,nalpha,do_radiation
- use part,             only:npart,fxyzu,alphaind
- use deriv,            only:get_derivs_global,get_density_global
- use timestep,         only:dtmax
-#ifdef LIVE_ANALYSIS
- use analysis,         only:do_analysis
- use part,             only:igas,massoftype,rad,xyzh,vxyzu,rho
- use fileutils,        only:numfromfile
- use io,               only:ianalysis
- use radiation_utils,  only:set_radiation_and_gas_temperature_equal
+!
+!--set initial chemical abundance values
+!
+#ifdef KROME
+ call initialise_krome()
+ dtextforce = min(dtextforce,dtmax/2.0**10)  ! Required since a cooling timestep is not initialised for implicit cooling
 #endif
  real,            intent(in)  :: time
  character(*),    intent(in)  :: dumpfile
