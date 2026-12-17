@@ -25,11 +25,42 @@ module raytracer
  use healpix
 
  implicit none
- public :: get_all_integrands, get_all_tau_single
+ public :: get_all_tau, get_all_integrands
 
  private
 
+ integer :: ntruncated = 0 ! number of rays that reached the maximum number of points
+
 contains
+
+ !------------------------------------------------------------------------------------
+ !+
+ !  Returns the optical depth at each particle's location, integrated
+ !  outwards from the star or inwards from the outer edge of the gas
+ !+
+ !  IN: npart:           The number of SPH particles
+ !  IN: nptmass:         The number of sink particles
+ !  IN: xyzm_ptmass:     The array containing the properties of the sink particle
+ !  IN: xyzh:            The array containing the particles position+smooting lenght
+ !  IN: rho:             The array containing the density of all SPH particles
+ !  IN: kappa_cgs:       The array containing the opacities of all SPH particles
+ !  IN: order:           The healpix order which is used for the uniform ray sampling
+ !  IN: outwards:        The direction of the ray, true for outwards false for inwards
+ !+
+ !  OUT: tau:            The array of optical depths for each SPH particle
+ !+
+ !------------------------------------------------------------------------------------
+subroutine get_all_tau(npart, nptmass, xyzmh_ptmass, xyzh, rho, kappa_cgs, order, outwards, tau)
+ integer, intent(in)  :: npart, order, nptmass
+ real,    intent(in)  :: kappa_cgs(:), xyzh(:,:), xyzmh_ptmass(:,:), rho(:)
+ logical, intent(in)  :: outwards
+ real,    intent(out) :: tau(:)
+ real :: tau_lucy(0), column_density(0)
+
+ call get_all_integrands(npart, nptmass, xyzmh_ptmass, xyzh, rho, kappa_cgs, order, tau, tau_lucy, column_density, &
+                         (/.true.,.false.,.false./), outwards)
+
+end subroutine get_all_tau
 
  !------------------------------------------------------------------------------------
  !+
@@ -40,31 +71,45 @@ contains
  !  IN: nptmass:         The number of sink particles
  !  IN: xyzm_ptmass:     The array containing the properties of the sink particle
  !  IN: xyzh:            The array containing the particles position+smooting lenght
- !  IN: xyzh:            The array containing the particles position+smooting lenght
+ !  IN: rho:             The array containing the density of all SPH particles
  !  IN: kappa_cgs:       The array containing the opacities of all SPH particles
  !  IN: order:           The healpix order which is used for the uniform ray sampling
  !  IN: type:            The type of integrands to use (tau, tau_lucy, column density) in a list as e.g. [.true., .false., .false.]
+ !  OPT: outwards:       The direction of integration of tau, true (default) for outwards false for inwards
  !+
  !  OUT: tau:            The array of optical depths for each SPH particle
+ !  OUT: tau_lucy:       The array of Lucy optical depths for each SPH particle
+ !  OUT: column_density: The array of column densities (in g/cm^2) for each SPH particle
  !+
  !------------------------------------------------------------------------------------
-subroutine get_all_integrands(npart, nptmass, xyzmh_ptmass, xyzh, kappa_cgs, order, tau, tau_lucy, column_density, type)
+subroutine get_all_integrands(npart, nptmass, xyzmh_ptmass, xyzh, rho, kappa_cgs, order, tau, tau_lucy, column_density, &
+                              type, outwards)
  use part,   only: iReff
+ use io,     only: warning
  integer, intent(in) :: npart, order, nptmass
- real, intent(in)    :: kappa_cgs(:), xyzh(:,:), xyzmh_ptmass(:,:)
+ real, intent(in)    :: kappa_cgs(:), xyzh(:,:), xyzmh_ptmass(:,:), rho(:)
  real, intent(out)   :: tau(:), tau_lucy(:), column_density(:)
+ logical, dimension(3), intent(in) :: type
+ logical, intent(in), optional     :: outwards
  real, dimension(npart)   :: tau_temp, tau_lucy_temp, column_density_temp
  real :: Rinject
- logical, dimension(3), intent(in) :: type
+ logical :: outw
 
+ outw = .true.
+ if (present(outwards)) outw = outwards
 
  Rinject = xyzmh_ptmass(iReff,1)
  if (nptmass == 2 ) then
-    call get_all_integrands_companion(npart, xyzmh_ptmass(1:3,1), xyzmh_ptmass(iReff,1), xyzh, kappa_cgs, &
-            Rinject, xyzmh_ptmass(1:3,2), xyzmh_ptmass(iReff,2), order, tau_temp, tau_lucy_temp, column_density_temp, type)
+    call get_all_integrands_companion(npart, xyzmh_ptmass(1:3,1), xyzmh_ptmass(iReff,1), xyzh, rho, kappa_cgs, &
+            Rinject, xyzmh_ptmass(1:3,2), xyzmh_ptmass(iReff,2), order, outw, tau_temp, tau_lucy_temp, &
+            column_density_temp, type)
  else
-    call get_all_integrands_single(npart, xyzmh_ptmass(1:3,1), xyzmh_ptmass(iReff,1), xyzh,&
-         kappa_cgs, Rinject, order, tau_temp, tau_lucy_temp, column_density_temp, type)
+    call get_all_integrands_single(npart, xyzmh_ptmass(1:3,1), xyzmh_ptmass(iReff,1), xyzh, rho, &
+         kappa_cgs, Rinject, order, outw, tau_temp, tau_lucy_temp, column_density_temp, type)
+ endif
+ if (ntruncated > 0) then
+    call warning('raytracer','rays truncated at the maximum number of points, outer optical depths are approximate')
+    ntruncated = 0
  endif
 
  if (type(1)) tau(:npart) = tau_temp
@@ -83,10 +128,12 @@ end subroutine get_all_integrands
  !  IN: npart:           The number of SPH particles
  !  IN: primary:         The xyz coordinates of the primary star
  !  IN: xyzh:            The array containing the particles position+smooting lenght
+ !  IN: rho:             The array containing the density of all SPH particles
  !  IN: kappa:           The array containing the kappa of all SPH particles
  !  IN: Rstar:           The radius of the primary star
  !  IN: Rinject:         The particles injection radius
  !  IN: order:           The healpix order which is used for the uniform ray sampling
+ !  IN: outwards:        The direction of integration of tau, true for outwards false for inwards
  !  IN: type:            The type of integrands to use (tau, tau_lucy, tau_lucy_1D) in a list as e.g. [.true., .false., .false.]
  !+
  !  OUT: taus:           The array of optical depths to each SPH particle
@@ -94,10 +141,12 @@ end subroutine get_all_integrands
  !  OUT: column_density: The array of column densities to each SPH particle
  !+
  !---------------------------------------------------------------------------------
-subroutine get_all_integrands_single(npart, primary, Rstar, xyzh, kappa, Rinject, order, tau, tau_lucy, column_density, type)
+subroutine get_all_integrands_single(npart, primary, Rstar, xyzh, rho, kappa, Rinject, order, outwards, &
+                                     tau, tau_lucy, column_density, type)
  use part, only : isdead_or_accreted
  integer, intent(in) :: npart,order
- real, intent(in)    :: primary(3), kappa(:), Rstar, Rinject, xyzh(:,:)
+ real, intent(in)    :: primary(3), kappa(:), Rstar, Rinject, xyzh(:,:), rho(:)
+ logical, intent(in) :: outwards
  real, intent(out)   :: tau(:), tau_lucy(:), column_density(:)
  logical, dimension(3), intent(in) :: type
 
@@ -124,14 +173,14 @@ subroutine get_all_integrands_single(npart, primary, Rstar, xyzh, kappa, Rinject
 
  !$omp parallel default(none) &
  !$omp private(ray_dir) &
- !$omp shared(nrays,nsides,primary,kappa,xyzh,Rstar,Rinject,rays_dist) &
+ !$omp shared(nrays,nsides,primary,kappa,xyzh,rho,Rstar,Rinject,rays_dist,outwards) &
  !$omp shared(rays_tau,rays_tau_lucy,rays_column_density,rays_dim, type)
  !$omp do
  do i = 1, nrays
     !returns ray_dir, the unit vector identifying a ray (index i-1 because healpix starts counting from index 0)
     call pix2vec_nest(nsides, i-1, ray_dir)
     !calculate the properties along the ray (tau, distance, number of points)
-    call ray_tracer(primary,ray_dir,xyzh,kappa,Rstar,Rinject, &
+    call ray_tracer(primary,ray_dir,xyzh,rho,kappa,Rstar,Rinject,outwards, &
                rays_tau(:,i), rays_tau_lucy(:,i), rays_column_density(:,i), rays_dist(:,i), rays_dim(i), type)
  enddo
  !$omp enddo
@@ -171,6 +220,7 @@ end subroutine get_all_integrands_single
  !  IN: npart:           The number of SPH particles
  !  IN: primary:         The xyz coordinates of the primary star
  !  IN: xyzh:            The array containing the particles position+smooting lenght
+ !  IN: rho:             The array containing the density of all SPH particles
  !  IN: kappa:           The array containing the opacity of all the SPH particles
  !  IN: Rstar:           The radius of the primary star
  !  IN: Rinject:         The particles injection radius
@@ -182,11 +232,12 @@ end subroutine get_all_integrands_single
  !  OUT: tau:            The array of optical depths for each SPH particle
  !+
  !--------------------------------------------------------------------------
-subroutine get_all_integrands_companion(npart, primary, Rstar, xyzh, kappa, Rinject, companion, Rcomp, &
-                                 order, tau, tau_lucy, column_density, type)
+subroutine get_all_integrands_companion(npart, primary, Rstar, xyzh, rho, kappa, Rinject, companion, Rcomp, &
+                                 order, outwards, tau, tau_lucy, column_density, type)
  use part, only : isdead_or_accreted
  integer, intent(in) :: npart, order
- real, intent(in)    :: primary(3), companion(3), kappa(:), Rstar, Rinject, xyzh(:,:), Rcomp
+ real, intent(in)    :: primary(3), companion(3), kappa(:), Rstar, Rinject, xyzh(:,:), Rcomp, rho(:)
+ logical, intent(in) :: outwards
  real, intent(out)   :: tau(:), tau_lucy(:), column_density(:)
  logical, dimension(3), intent(in) :: type
 
@@ -221,7 +272,7 @@ subroutine get_all_integrands_companion(npart, primary, Rstar, xyzh, kappa, Rinj
 
  !$omp parallel default(none) &
  !$omp private(ray_dir,theta,root,sep) &
- !$omp shared(nrays,nsides,primary,kappa,xyzh,Rstar,Rinject,Rcomp,rays_dist) &
+ !$omp shared(nrays,nsides,primary,kappa,xyzh,rho,Rstar,Rinject,Rcomp,rays_dist,outwards) &
  !$omp shared(rays_tau,rays_tau_lucy,rays_column_density,rays_dim,type) &
  !$omp shared(uvecCompanion,normCompanion,cosphi,sinphi,theta0)
  !$omp do
@@ -240,7 +291,7 @@ subroutine get_all_integrands_companion(npart, primary, Rstar, xyzh, kappa, Rinj
     !   call ray_tracer(primary,ray_dir,xyzh,kappa,Rstar,Rinject, &
     !           rays_tau(:,i), rays_tau_lucy(:,i), rays_column_density(:,i), rays_dist(:,i), rays_dim(i), type, sep)
     !else
-    call ray_tracer(primary,ray_dir,xyzh,kappa,Rstar,Rinject, &
+    call ray_tracer(primary,ray_dir,xyzh,rho,kappa,Rstar,Rinject,outwards, &
                rays_tau(:,i), rays_tau_lucy(:,i), rays_column_density(:,i), rays_dist(:,i), rays_dim(i), type)
 
  enddo
@@ -443,29 +494,31 @@ end subroutine get_integrands_on_ray
  !  IN: ray:             The unit vector of the direction in which the
  !                       optical depth will be calculated
  !  IN: xyzh:            The array containing the particles position+smoothing lenght
+ !  IN: rho:             The array containing the particles density
  !  IN: kappa:           The array containing the particles opacity
  !  IN: Rstar:           The radius of the primary star
  !  IN: Rinject:         The particles injection radius
+ !  IN: outwards:        The direction of integration of tau, true for outwards false for inwards
  !  IN: type:            The type of integrands to use (tau, tau_lucy, tau_lucy_1D) in a list as e.g. [.true., .false., .false.]
  !+
  !  OUT: tau_along_ray:  The vector of cumulative optical depth along the ray
  !  OUT: tauL_along_ray: The vector of cumulative optical depth along the ray for tau_lucy
- !  OUT: column_density_along_ray: The vector of cumulative column density along the ray
+ !  OUT: column_density_along_ray: The vector of cumulative column density (in g/cm^2) along the ray
  !  OUT: dist_along_ray: The vector of distances from the primary along the ray
  !  OUT: len:            The length of tau_along_ray and dist_along_ray
  !+
  !  OPT: maxDistance:    The maximal distance the ray needs to be traced
  !+
  !--------------------------------------------------------------------------
-subroutine ray_tracer(primary, ray, xyzh, kappa, Rstar, Rinject, tau_along_ray, tauL_along_ray, column_density_along_ray, &
-                  dist_along_ray, len, type, maxDistance)
- use units, only:unit_opacity, unit_density
- !use part,  only:itauL_alloc
- real, intent(in)     :: primary(3), ray(3), Rstar, Rinject, xyzh(:,:), kappa(:)
+subroutine ray_tracer(primary, ray, xyzh, rho, kappa, Rstar, Rinject, outwards, tau_along_ray, tauL_along_ray, &
+                  column_density_along_ray, dist_along_ray, len, type, maxDistance)
+ use units, only:unit_opacity
+ real, intent(in)     :: primary(3), ray(3), Rstar, Rinject, xyzh(:,:), kappa(:), rho(:)
+ logical, intent(in)  :: outwards
  real, optional       :: maxDistance
  real, intent(out)    :: dist_along_ray(:), tau_along_ray(:), tauL_along_ray(:), column_density_along_ray(:)
  integer, intent(out) :: len
- real, parameter :: tau_max = 99.0, tauL_max = 2.0/3.0, column_density_max = 1.0e99
+ real, parameter :: tau_max = 99.0, column_density_max = 1.0e99
  logical, dimension(3), intent(in) :: type
 
 
@@ -478,7 +531,7 @@ subroutine ray_tracer(primary, ray, xyzh, kappa, Rstar, Rinject, tau_along_ray, 
  do while (inext==0)
     h = h*2.
     !find the next point along the ray : index inext
-    call find_next(primary+Rinject*ray, h, ray, xyzh, kappa, previousdtaudr, previousdrhodr, dr, inext)
+    call find_next(primary+Rinject*ray, h, ray, xyzh, rho, kappa, previousdtaudr, previousdrhodr, dr, inext)
  enddo
 
  if (.not. type(1)) then
@@ -505,18 +558,13 @@ subroutine ray_tracer(primary, ray, xyzh, kappa, Rstar, Rinject, tau_along_ray, 
  distance          = Rinject
  dist_along_ray(i) = distance
 
- dtauLdr = 0.
- previousdtauLdr = 0.
- nextdtauLdr = 0.
+ previousdtauLdr = previousdtaudr * (Rstar/distance)**2
 
- drhodr = 0.
- previousdrhodr = 0.
- nextdrhodr = 0.
-
- do while (hasNext(inext,distance,maxDistance))
+ !keep one point free for maxDistance
+ do while (hasNext(inext,distance,maxDistance) .and. i < size(dist_along_ray)-1)
 
     distance = distance+dr
-    call find_next(primary + distance*ray, xyzh(4,inext), ray, xyzh, kappa, nextdtaudr, nextdrhodr, next_dr, inext)
+    call find_next(primary + distance*ray, xyzh(4,inext), ray, xyzh, rho, kappa, nextdtaudr, nextdrhodr, next_dr, inext)
     i = i + 1
 
     if (type(1)) then
@@ -533,29 +581,34 @@ subroutine ray_tracer(primary, ray, xyzh, kappa, Rstar, Rinject, tau_along_ray, 
     endif
 
     if (type(3)) then
-       nextdrhodr = drhodr
        drhodr = (nextdrhodr + previousdrhodr)/2.
        previousdrhodr = nextdrhodr
-       column_density_along_ray(i) = column_density_along_ray(i-1) + dr*drhodr/unit_density
+       !fix units for column density (rho & r are in code units)
+       column_density_along_ray(i) = column_density_along_ray(i-1) + dr*drhodr/unit_opacity
     endif
 
     dist_along_ray(i) = distance
     dr                = next_dr
 
  enddo
-
- if (type(1) .and. present(maxDistance)) then
-    i = i + 1
-    tau_along_ray(i)  = tau_max
-    dist_along_ray(i) = maxDistance
+ if (hasNext(inext,distance,maxDistance)) then
+    !$omp atomic
+    ntruncated = ntruncated + 1
  endif
 
- if (type(3) .and. present(maxDistance)) then
+ if (present(maxDistance) .and. (type(1) .or. type(3))) then
     i = i + 1
-    column_density_along_ray(i) = column_density_max
+    if (type(1)) tau_along_ray(i) = tau_max
+    tauL_along_ray(i) = tauL_along_ray(i-1)
+    if (type(3)) column_density_along_ray(i) = column_density_max
     dist_along_ray(i) = maxDistance
  endif
  len = i
+
+ if (type(1) .and. .not. outwards) then
+    !reverse integration start from zero outward and integrate inwards
+    tau_along_ray(1:len) = tau_along_ray(len) - tau_along_ray(1:len)
+ endif
 
  if (type(2)) then
     !reverse integration start from zero inward
@@ -604,17 +657,19 @@ end function hasNext
  !  IN: ray:             The unit vector of the direction in which the next
  !                       point will be calculated
  !  IN: xyzh:            The array containing the particles position+smoothing length
+ !  IN: rho:             The array containing the particles density
  !  IN: kappa:           The array containing the particles opacity
  !  IN: inext:           The index of the initial point
  !                       (this point will not be considered as possible next point)
  !+
  !  OUT: dtaudr:         The radial optical depth derivative at the given location (inpoint)
+ !  OUT: drhodr:         The radial column density derivative at the given location (inpoint)
  !  OUT: distance:       The distance to the next point
  !  OUT: inext:          The index of the next point on the ray
  !+
  !--------------------------------------------------------------------------
-subroutine find_next(inpoint, h, ray, xyzh, kappa, dtaudr, drhodr, distance, inext)
- use linklist, only:getneigh_pos,ifirstincell,listneigh
+subroutine find_next(inpoint, h, ray, xyzh, rho, kappa, dtaudr, drhodr, distance, inext)
+ use neighkdtree, only:getneigh_pos,leaf_is_active,listneigh
  use kernel,   only:radkern,cnormk,wkern
  use part,     only:hfact
  real,    intent(in)    :: xyzh(:,:), kappa(:), inpoint(:), ray(:), h, rho(:)
@@ -643,8 +698,8 @@ subroutine find_next(inpoint, h, ray, xyzh, kappa, dtaudr, drhodr, distance, ine
     norm_sq = dot_product(vec,vec)
     q       = sqrt(norm_sq)/xyzh(4,listneigh(i))
     !add optical depth contribution from each particle
-    dtaudr = dtaudr+wkern(q*q,q)*kappa(j)*rhoh(xyzh(4,j), massoftype(igas))
-    drhodr = drhodr+wkern(q*q,q)*rhoh(xyzh(4,j), massoftype(igas))
+    dtaudr = dtaudr+wkern(q*q,q)*kappa(listneigh(i))*rho(listneigh(i))
+    drhodr = drhodr+wkern(q*q,q)*rho(listneigh(i))
 
     ! find the next particle : among the neighbours find the particle located the closest to the ray
     if (listneigh(i)  /=  prev) then

@@ -33,7 +33,7 @@ module part
                maxphase,maxgradh,maxan,maxdustan,maxmhdan,maxprad,maxp_nucleation,&
                maxTdust,store_dust_temperature,use_krome,maxp_krome, &
                do_radiation,gr,maxgr,maxgran,n_nden_phantom,do_nucleation,&
-               inucleation,itau_alloc,itauL_alloc,inject_parts,use_apr,apr_maxlevel,&
+               inucleation,itau_alloc,itauL_alloc,icolumn_alloc,inject_parts,use_apr,apr_maxlevel,&
                maxp_apr,maxptmassgr,use_sinktree,nvel_ptmass
  use dtypekdtree, only:kdnode
 #ifdef KROME
@@ -277,11 +277,6 @@ module part
  real, allocatable :: cool_rate(:)
  character(len=*), parameter :: cool_rate_label = 'cool_rate'
 !
-!--Cooling rate storage
-!
- real, allocatable :: cool_rate(:)
- character(len=*), parameter :: cool_rate_label = 'cool_rate'
-!
 !--Dust formation - theory of moments
 !
  real, allocatable :: dust_temp(:)
@@ -433,7 +428,8 @@ module part
  integer, parameter :: ipartbufsize = 142 + 6*maxdustsmall + 2*maxdusttypes &
                                     + max(nabundances,krome_nmols) &
                                     + 3 + n_nden_phantom & ! Bxyz, nden_nimhd
-                                    + 6  ! Stamatellos cooling stores
+                                    + 6 & ! Stamatellos cooling stores
+                                    + 2  ! alpha_rad, column_density
 
  real            :: hfact,Bextx,Bexty,Bextz,tolh
  integer         :: npart

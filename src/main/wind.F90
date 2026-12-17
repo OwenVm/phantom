@@ -110,7 +110,7 @@ subroutine setup_wind(params,u_to_T,rsonic,tsonic,stype)
     print*,params%Rstar/udist,params%Rinject/udist,rsonic/udist,tsonic
     stop
  elseif (iget_tdust == 4 .or. iget_tdust == 5) then
-    call get_initial_tau_lucy(r0, v0, T0, time_end, tau_lucy_init)
+    call get_initial_tau_lucy(params,time_end,tau_lucy_init)
  else
     if (idust_opacity /= 2) call set_abundances
     call get_initial_wind_speed(params,time_end,rsonic,tsonic,stype)
@@ -306,14 +306,11 @@ subroutine init_wind(params,time_end,state,tau_lucy_init)
  elseif (iget_tdust == 1) then
     state%Tdust = params%Tstar
  elseif (iget_tdust == 2 .or. iget_tdust == 3) then
-    state%Tdust = Tstar*(.5)**(1./4.)
+    state%Tdust = params%Tstar*(.5)**(1./4.)
  elseif (iget_tdust == 4 .or. iget_tdust == 5) then
-    state%Tdust = Tstar*(.5+3./4.*state%tau_lucy)**(1./4.)
- endif
- if (present(tau_lucy_init)) then
-    state%tau_lucy = tau_lucy_init
- else
-    state%tau_lucy = 2./3.
+    state%Tdust = params%Tstar*(.5+3./4.*state%tau_lucy)**(1./4.)
+ elseif (iget_tdust == 6) then
+    state%Tdust = params%Tstar*(.5)**(2./(4.+tdust_p))
  endif
  state%kappa  = kappa_gas
  state%Q      = 0.
@@ -422,8 +419,9 @@ subroutine wind_step(params,state)
     if (update_muGamma) call calc_muGamma(state%rho,state%Tg,state%mu,state%gamma,pH,pH_tot)
  endif
 
- if (itau_alloc == 1 .and. iget_tdust /= 5) then ! In the combination approximation only the non spherically symmetric part gets attenuated
-    state%alpha_Edd = calc_Eddington_factor(Mstar_cgs, Lstar_cgs, state%kappa, state%tau)
+ ! in the combination approximation only the non spherically symmetric part gets attenuated
+ if (itau_alloc == 1 .and. iget_tdust /= 5) then
+    state%alpha_Edd = calc_Eddington_factor(params%Mstar,params%Lstar,state%kappa,state%tau)
  else
     state%alpha_Edd = calc_Eddington_factor(params%Mstar,params%Lstar,state%kappa)
  endif
@@ -450,8 +448,8 @@ subroutine wind_step(params,state)
 
  !calculate dust temperature using new r and old tau
  if (iget_tdust == 4 .or. iget_tdust == 5) then
-    tau_lucy_bounded = max(0., state%tau_lucy)
-    state%Tdust = Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
+    tau_lucy_bounded = max(0.,state%tau_lucy)
+    state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
  elseif (iget_tdust == 3) then
     !Flux dilution with attenuation
     state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2))*exp(-state%tau))**(1./4.)
@@ -461,7 +459,7 @@ subroutine wind_step(params,state)
  elseif (iget_tdust == 1) then
     ! T(r) relation
     state%Tdust = params%Tstar*(state%Rstar/state%r)**tdust_exp
- elseif (iget_tdust == 5) then
+ elseif (iget_tdust == 6) then
     ! Bladh & Hoefner (2012) power law
     state%Tdust = params%Tstar*(.5*state%Rstar/state%r)**(2./(4.+tdust_p))
  else
@@ -484,8 +482,8 @@ subroutine wind_step(params,state)
 
  !update dust temperature using new r and new tau
  if (iget_tdust == 4 .or. iget_tdust == 5) then
-    tau_lucy_bounded = max(0., state%tau_lucy)
-    state%Tdust = Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
+    tau_lucy_bounded = max(0.,state%tau_lucy)
+    state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
  elseif (iget_tdust == 3) then
     state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2))*exp(-state%tau))**(1./4.)
  endif
@@ -554,8 +552,9 @@ subroutine wind_step(params,state)
     if (update_muGamma) call calc_muGamma(state%rho,state%Tg,state%mu,state%gamma,pH,pH_tot)
  endif
 
- if (itau_alloc == 1 .and. iget_tdust /= 5) then ! In the combination approximation only the non spherically symmetric part gets attenuated
-    state%alpha_Edd = calc_Eddington_factor(Mstar_cgs, Lstar_cgs, state%kappa, state%tau)
+ ! in the combination approximation only the non spherically symmetric part gets attenuated
+ if (itau_alloc == 1 .and. iget_tdust /= 5) then
+    state%alpha_Edd = calc_Eddington_factor(params%Mstar,params%Lstar,state%kappa,state%tau)
  else
     state%alpha_Edd = calc_Eddington_factor(params%Mstar,params%Lstar,state%kappa)
  endif
@@ -599,15 +598,15 @@ subroutine wind_step(params,state)
 
  !calculate dust temperature using new r but old tau
  if (iget_tdust == 4 .or. iget_tdust == 5) then
-    tau_lucy_bounded = max(0., state%tau_lucy)
-    state%Tdust = Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
+    tau_lucy_bounded = max(0.,state%tau_lucy)
+    state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
  elseif (iget_tdust == 3) then
     state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2))*exp(-state%tau))**(1./4.)
  elseif (iget_tdust == 2) then
     state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)))**(1./4.)
  elseif (iget_tdust == 1) then
     state%Tdust = params%Tstar*(state%Rstar/state%r)**tdust_exp
- elseif (iget_tdust == 5) then
+ elseif (iget_tdust == 6) then
     state%Tdust = params%Tstar*(.5*state%Rstar/state%r)**(2./(4.+tdust_p))
  else
     state%Tdust = state%Tg
@@ -628,8 +627,8 @@ subroutine wind_step(params,state)
 
  !update dust temperature with new r and new tau
  if (iget_tdust == 4 .or. iget_tdust == 5) then
-    tau_lucy_bounded = max(0., state%tau_lucy)
-    state%Tdust = Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
+    tau_lucy_bounded = max(0.,state%tau_lucy)
+    state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2)+3./2.*tau_lucy_bounded))**(1./4.)
  elseif (iget_tdust == 3) then
     state%Tdust = params%Tstar * (.5*(1.-sqrt(1.-(state%Rstar/state%r)**2))*exp(-state%tau))**(1./4.)
  endif
@@ -692,7 +691,8 @@ subroutine calc_wind_profile(params,time_end,state,tau_lucy_init)
  do while(state%dt > dtmin .and. state%Tg > Tdust_stop .and. .not.state%error .and. state%spcode == 0)
     tau_lucy_last = state%tau_lucy
 
-    call wind_step(state)
+    call wind_step(params,state)
+
     if ((iget_tdust == 4 .or. iget_tdust == 5) .and. state%tau_lucy < 0.) exit
     !if (state%r == state%r_old .or. state%tau_lucy < -1.) state%error = .true.
     if (state%r == state%r_old) state%error = .true.
@@ -1222,32 +1222,47 @@ subroutine save_windprofile (params,rout,rfill,tend,tcross,tfill,filename,isink)
  use physcon,          only:au
  use units,            only:utime
  use dust_formation,   only:idust_opacity
- use ptmass_radiation, only:iget_tdust
- use ptmass_radiation, only:rtau
- real, intent(in) :: r0, v0, T0, tend, rout
- real, intent(out) :: tcross          !time to cross the entire integration domain
- character(*), intent(in) :: filename
- real, parameter :: Tdust_stop = 1.   ! Temperature at outer boundary of wind simulation
+ use ptmass_radiation, only:iget_tdust,rtau
+ use options,          only:write_files
+ use io,               only:id,master
+ integer,           intent(in)  :: isink
+ type(wind_params), intent(in)  :: params
+ real,              intent(in)  :: tend,rout,rfill
+ real,              intent(out) :: tcross,tfill          !time to cross the entire integration domain
+ character(*),      intent(in)  :: filename
+
  integer, parameter :: nlmax = 8192   ! maxium number of steps store in the 1D profile
  integer :: iu
  real :: time_end, tau_lucy_init
- real :: r_incr,v_incr,T_incr,mu_incr,gamma_incr,r_base,v_base,T_base,mu_base,gamma_base,eps
- real, allocatable :: trvurho_temp(:,:), rtau_temp(:,:), JKmuS_temp(:,:)
+ real :: r_incr,v_incr,T_incr,mu_incr,gamma_incr,r_base,v_base,T_base,mu_base,gamma_base,&
+         eps,time_base,time_incr,r_bound,alpha_bound
+ logical :: supersonic
+ real, allocatable :: trvurho_temp(:,:)
+ real, allocatable :: JKmuS_temp(:,:)
+ real, allocatable :: rtau_temp(:,:)
  type(wind_state) :: state
  integer :: iter,itermax,nwrite,writeline
- logical :: do_write
+ logical :: do_write,store_rtau
  character(len=64) :: cstop
 
  if (.not. allocated(trvurho_temp)) allocate (trvurho_temp(5,nlmax))
- if (iget_tdust == 5 .and. .not. allocated(rtau_temp)) allocate (rtau_temp(3,nlmax))
  if (idust_opacity == 2 .and. .not. allocated(JKmuS_temp)) allocate (JKmuS_temp(n_nucleation,nlmax))
+ ! the combination approximation (iget_tdust=5) uses the tau profile of the first star
+ store_rtau = (iget_tdust == 5 .and. isink == 1)
+ if (store_rtau) allocate (rtau_temp(3,nlmax))
 
- write (*,'("Saving 1D model to ",A)') trim(filename)
- !time_end = tmax*utime
- time_end = tend
+ ! the profile is computed on every MPI task, but written by the master task only
+ do_write = write_files .and. id==master
+ if (do_write) write (*,'("Saving 1D model to ",A)') trim(filename)
+ if (rfill > 0.) then
+    !set a large time_end so the time integration allows the particles to reach rfill
+    time_end = 1e7*utime
+ else
+    time_end = tend
+ endif
  if (iget_tdust == 4 .or. iget_tdust == 5) then
-    call get_initial_tau_lucy(r0, v0, T0, tend, tau_lucy_init)
-    call init_wind(r0, v0, T0, tend, state, tau_lucy_init)
+    call get_initial_tau_lucy(params,time_end,tau_lucy_init)
+    call init_wind(params,time_end,state,tau_lucy_init)
  else
     call init_wind(params,time_end,state)
  endif
@@ -1261,19 +1276,30 @@ subroutine save_windprofile (params,rout,rfill,tend,tcross,tfill,filename,isink)
  iter      = 0
  itermax   = int(huge(itermax)/10.) !this number is huge but may be needed for RK6 solver
  tcross    = huge(0.)
- writeline = 1
+ tfill     = -1.
+ writeline = 0
 
  r_base     = state%r
  v_base     = state%v
  T_base     = state%Tg
  mu_base    = state%mu
  gamma_base = state%gamma
+ time_base  = state%time+1e-4
 
+ ! a supersonic wind that decelerates to the sound speed has no steady-state solution:
+ ! the wind is bound and the profile beyond this radius is not physical
+ supersonic = (state%v > state%c)
+ r_bound    = -1.
+ alpha_bound = 0.
+
+ ! the first row is the state at injection, so that the profile at age zero is exact
+ writeline = 1
  trvurho_temp(:,writeline) = (/state%time,state%r,state%v,state%u,state%rho/)
- if (iget_tdust == 5) rtau_temp(:,writeline) = (/state%r,state%tau_lucy,state%tau/)
  if (idust_opacity == 2) JKmuS_temp(:,writeline) = (/state%JKmuS(1:n_nucleation)/)
+ if (store_rtau) rtau_temp(:,writeline) = (/state%r,state%tau_lucy,state%tau/)
 
- do while(state%time < time_end .and. iter < itermax .and. state%Tg > Tdust_stop .and. writeline < nlmax)
+ do while((state%r < rfill .or. state%time < time_end) .and. tfill < 0. .and. &
+      iter < itermax .and. state%Tg > Tdust_stop .and. writeline < nlmax)
     iter = iter+1
     call wind_step(params,state)
     state%Tg = max(state%Tg,1.0001*Tdust_stop)
@@ -1302,8 +1328,8 @@ subroutine save_windprofile (params,rout,rfill,tend,tcross,tfill,filename,isink)
        time_base  = state%time
        gamma_base = state%gamma
        trvurho_temp(:,writeline) = (/state%time,state%r,state%v,state%u,state%rho/)
-       if (iget_tdust == 5) rtau_temp(:,writeline) = (/state%r,state%tau_lucy,state%tau/)
        if (idust_opacity == 2) JKmuS_temp(:,writeline) = (/state%JKmuS(1:n_nucleation)/)
+       if (store_rtau) rtau_temp(:,writeline) = (/state%r,state%tau_lucy,state%tau/)
 
     endif
     if (state%r > rout)  tcross = min(state%time,tcross)
@@ -1330,24 +1356,19 @@ subroutine save_windprofile (params,rout,rfill,tend,tcross,tfill,filename,isink)
  if (do_write) close(iu)
  !stop 'save_windprofile'
 
- if (allocated(trvurho_1D)) deallocate(trvurho_1D)
- allocate (trvurho_1D(5, writeline))
- trvurho_1D(:,:) = trvurho_temp(:,1:writeline)
- deallocate(trvurho_temp)
- if (iget_tdust == 5) then
-    if (allocated(rtau)) deallocate(rtau)
-    allocate (rtau(3, writeline))
-    rtau(:,:) = rtau_temp(:,1:writeline)
-    deallocate(rtau_temp)
- elseif (idust_opacity == 2) then
-    if (allocated(JKmuS_1D)) deallocate(JKmuS_1D)
-    allocate (JKmuS_1D(n_nucleation, writeline))
-    JKmuS_1D(:,:) = JKmuS_temp(:,1:writeline)
+ if (idust_opacity == 2) then
+    call store_wind_profile(isink,writeline,trvurho_temp,JKmuS_temp)
     deallocate(JKmuS_temp)
  else
     call store_wind_profile(isink,writeline,trvurho_temp)
  endif
  deallocate(trvurho_temp)
+ if (store_rtau) then
+    if (allocated(rtau)) deallocate(rtau)
+    allocate(rtau(3,writeline))
+    rtau(:,:) = rtau_temp(:,1:writeline)
+    deallocate(rtau_temp)
+ endif
 
 end subroutine save_windprofile
 

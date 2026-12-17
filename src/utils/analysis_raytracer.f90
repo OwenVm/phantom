@@ -29,7 +29,6 @@ module analysis
  use neighkdtree,      only:build_tree,allocate_neigh,deallocate_neigh
  use part,             only:itauL_alloc,eos_vars,nptmass,tau_lucy
  use ptmass_radiation, only:iget_tdust
- use units,            only:umass,udist
 
  implicit none
 
@@ -51,7 +50,7 @@ subroutine do_analysis(dumpfile,num,xyzh,vxyzu,particlemass,npart,time,iunit)
  logical :: existneigh
  character(100) :: neighbourfile
  character(100)   :: jstring, kstring
- real             :: primsec(4,2), rhopart(npart), kappa(npart), temp(npart), u(npart), &
+ real             :: primsec(4,2), rhopart(npart), kappa(npart), temp(npart), &
          xyzh2(4,npart), vxyzu2(4,npart), xyzmh_ptmass(nsinkproperties,2)
  real, allocatable :: tau(:)
  integer :: i,j,k,ierr,iu1,iu2,iu3,iu4, npart2!,iu
@@ -118,11 +117,11 @@ subroutine do_analysis(dumpfile,num,xyzh,vxyzu,particlemass,npart,time,iunit)
     close(iu4)
     ! Lucy approximation for Tdust
     !$omp parallel  do default(none) &
-    !$omp shared(npart,xa,ya,za,Rstar,Tstar,xyzh,temp,tauL,tau_lucy) &
+    !$omp shared(npart2,xa,ya,za,Rstar,Tstar,xyzh2,temp,tauL) &
     !$omp private(i,r)
     do i=1,npart2
-       if (.not.isdead_or_accreted(xyzh(4,i))) then
-          r = sqrt((xyzh(1,i)-xa)**2 + (xyzh(2,i)-ya)**2 + (xyzh(3,i)-za)**2)
+       if (.not.isdead_or_accreted(xyzh2(4,i))) then
+          r = sqrt((xyzh2(1,i)-xa)**2 + (xyzh2(2,i)-ya)**2 + (xyzh2(3,i)-za)**2)
           if (r  <  Rstar) r = Rstar
           temp(i) = Tstar * (.5*(1.-sqrt(1.-(Rstar/r)**2)+3./2.*tauL(i)))**(1./4.)
           !  print*,temp(i), tauL(i), tau_lucy(i)
@@ -130,8 +129,7 @@ subroutine do_analysis(dumpfile,num,xyzh,vxyzu,particlemass,npart,time,iunit)
     enddo
     !$omp end parallel do
     do i=1,npart2
-       rho(i) = rhoh(xyzh2(4,i), particlemass)*umass/udist**3
-       if (rho(i) < 1e-13) then
+       if (rhopart(i)*umass/udist**3 < 1e-13) then
           dlnT = (temp(i)-1200)/50
           if (dlnT > 50.) then
              kappa(i) = 0.
