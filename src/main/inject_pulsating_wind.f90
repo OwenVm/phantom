@@ -358,7 +358,7 @@ subroutine build_inner_heating()
  use cooling_functions,only:set_inner_heating,clear_inner_heating
  use cooling_solver,   only:calc_cooling_rate
  use dim,              only:store_dust_temperature
- use part,             only:xyzmh_ptmass,nptmass,maxeosvars,itemp
+ use part,             only:xyzmh_ptmass,nptmass,maxeosvars,itemp,hrho
  use physcon,          only:au
  use units,            only:udist,unit_ergg,utime
  use ptmass_radiation, only:iget_tdust,get_dust_temperature_from_ptmass,get_stellar_radius
@@ -375,8 +375,8 @@ subroutine build_inner_heating()
  r_lo = stellar_1D(1,1)/udist
  r_lo = max(r_lo,get_stellar_radius(xyzmh_ptmass(:,wind_emitting_sink)))
  r_hi = stellar_1D(1,size(stellar_1D,2))/udist
- if (iget_tdust == 3 .or. iget_tdust == 4) call warning(label, &
-    'inner heating: optical depth taken as zero when evaluating Tdust (iget_tdust=3,4)')
+ if (iget_tdust >= 3 .and. iget_tdust <= 5) call warning(label, &
+    'inner heating: optical depth taken as zero when evaluating Tdust (iget_tdust=3,4,5)')
 
  do j = 1,ngrid
     r_tab(j) = r_lo + (r_hi - r_lo)*real(j-1)/real(ngrid-1)
@@ -387,7 +387,9 @@ subroutine build_inner_heating()
  xyzh_tab(1,:) = xyzmh_ptmass(1,wind_emitting_sink) + r_tab
  xyzh_tab(2,:) = xyzmh_ptmass(2,wind_emitting_sink)
  xyzh_tab(3,:) = xyzmh_ptmass(3,wind_emitting_sink)
- xyzh_tab(4,:) = 1.          
+ do j = 1,ngrid
+    xyzh_tab(4,j) = hrho(rho_tab(j))
+ enddo
  eos_tab       = 0.
  eos_tab(itemp,:) = T_tab    
  tau_tab  = 0.
@@ -700,10 +702,11 @@ end subroutine setup_initial_atmosphere
 subroutine set_profile_muGamma(i1,i2,T,mu,gam,xyzh)
  use dim,              only:update_muGamma,store_dust_temperature
  use part,             only:eos_vars,itemp,imu,igamma,dust_temp,xyzmh_ptmass,nptmass
- use ptmass_radiation, only:get_dust_temperature_from_ptmass
+ use ptmass_radiation, only:get_dust_temperature_from_ptmass,interp_tau_profile,iget_tdust
  integer, intent(in) :: i1,i2
  real,    intent(in) :: T,mu,gam,xyzh(:,:)
  real :: tau0(max(i2-i1+1,0)),taul0(max(i2-i1+1,0))
+ integer :: i
 
  if (i2 < i1) return
  eos_vars(itemp,i1:i2) = T
@@ -715,6 +718,12 @@ subroutine set_profile_muGamma(i1,i2,T,mu,gam,xyzh)
  if (store_dust_temperature) then
     tau0  = 0.
     taul0 = 2./3.
+    if (iget_tdust == 5) then
+       ! give new particles the optical depths of the current 1D profile, if there is one
+       do i = i1,i2
+          call interp_tau_profile(norm2(xyzh(1:3,i)-xyzmh_ptmass(1:3,wind_emitting_sink)),taul0(i-i1+1),tau0(i-i1+1))
+       enddo
+    endif
     call get_dust_temperature_from_ptmass(i2-i1+1,xyzh(:,i1:i2),eos_vars(:,i1:i2),nptmass,xyzmh_ptmass, &
                                           dust_temp(i1:i2),tau=tau0,tau_lucy=taul0)
  endif

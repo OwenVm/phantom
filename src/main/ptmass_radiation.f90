@@ -42,6 +42,8 @@ module ptmass_radiation
  private
  ! 1D wind profile of (r [cm], tau_lucy, tau), used by the combination approximation (iget_tdust=5)
  real, allocatable, public :: rtau(:,:)
+ ! true if rtau is the spherical average of the ray-traced depths instead of a 1D wind solution
+ logical :: rtau_is_average = .false.
 
  character(len=*), parameter :: label = 'ptmass_radiation'
 
@@ -232,6 +234,8 @@ subroutine get_radiative_acceleration_from_star(r,dx,dy,dz,Mstar,Lstar,rstar,vwi
  if (present(tau_in)) then
     if (iget_tdust == 5) then
        ! in the combination approximation only the non spherically symmetric part gets attenuated
+       tau_lucy1D = 0.
+       tau_1D     = tau_in
        call interp_tau_profile(r,tau_lucy1D,tau_1D)
        tau = gamma_eq*(tau_in - tau_1D)
     else
@@ -313,6 +317,7 @@ subroutine get_dust_temperature(npart,xyzh,eos_vars,nptmass,xyzmh_ptmass,dust_te
                                iray_resolution, tau, tau_lucy, column_density, type)
     endif
  endif
+ if (iget_tdust == 5) call update_tau_profile(npart,xyzh,xyzmh_ptmass(1:3,1),tau,tau_lucy)
  !
  ! update Tdust with new optical depth. This step gives more consistency but may not be needed. To be checked
  !
@@ -424,6 +429,8 @@ subroutine get_dust_temperature_from_ptmass(npart,xyzh,eos_vars,nptmass,xyzmh_pt
           r = sqrt((xyzh(1,i)-xa)**2 + (xyzh(2,i)-ya)**2 + (xyzh(3,i)-za)**2)
           if (r  <  R_star) r = R_star
           if (ieee_is_nan(tau_lucy(i))) tau_lucy(i) = 2./3.
+          tau_lucy1D = tau_lucy(i)
+          tau_1D     = tau(i)
           call interp_tau_profile(r,tau_lucy1D,tau_1D)
           dust_temp(i) = T_star * (.5*(1.-sqrt(1.-(R_star/r)**2)+ &
                           3./2.*(tau_lucy1D+alpha_eq*(tau_lucy(i)-tau_lucy1D))) &
@@ -585,24 +592,88 @@ end function get_Teff
 
 !-----------------------------------------------------------------------
 !+
-!  interpolate tau_lucy and tau from the 1D wind profile at radius r (code units)
+!  interpolate tau_lucy and tau from the 1D profile at radius r (code units)
+!  tau_lucy and tau are returned unchanged if there is no profile yet
 !+
 !-----------------------------------------------------------------------
 subroutine interp_tau_profile(r,tau_lucy,tau)
  use table_utils, only:find_nearest_index_binary,interp_1d
  use units,       only:udist
- use io,          only:fatal
- real, intent(in)  :: r
- real, intent(out) :: tau_lucy,tau
+ real, intent(in)    :: r
+ real, intent(inout) :: tau_lucy,tau
  real    :: r_cgs
  integer :: indx
 
- if (.not.allocated(rtau)) call fatal(label,'iget_tdust=5 requires the 1D wind profile, computed only by inject_wind')
+ if (.not.allocated(rtau)) return
  r_cgs = r*udist
+ if (rtau_is_average) r_cgs = min(max(r_cgs,rtau(1,1)),rtau(1,size(rtau,2)))
  call find_nearest_index_binary(rtau(1,:),r_cgs,indx)
  tau_lucy = interp_1d(r_cgs,rtau(1,indx),rtau(1,indx+1),rtau(2,indx),rtau(2,indx+1))
  tau      = interp_1d(r_cgs,rtau(1,indx),rtau(1,indx+1),rtau(3,indx),rtau(3,indx+1))
 
 end subroutine interp_tau_profile
+
+!-----------------------------------------------------------------------
+!+
+!  spherical average of the ray-traced tau_lucy and tau in logarithmic
+!  radial bins around the star, used as the 1D profile if there is no
+!  1D wind solution (i.e. if rtau was not set by inject_wind) 
+!  This is Claudes invention, havent tested it 
+!+
+!-----------------------------------------------------------------------
+subroutine update_tau_profile(npart,xyzh,xyz_star,tau,tau_lucy)
+ use, intrinsic :: ieee_arithmetic, only:ieee_is_nan
+ use part,  only:isdead_or_accreted
+ use units, only:udist
+ integer, intent(in) :: npart
+ real,    intent(in) :: xyzh(:,:),xyz_star(3),tau(:),tau_lucy(:)
+ integer, parameter  :: nbins = 200
+ real    :: rsum(nbins),tsum(nbins),tlsum(nbins),r,rmin,rmax,dlogr
+ integer :: nbin(nbins),i,k,n
+
+ if (allocated(rtau) .and. .not.rtau_is_average) return
+
+ rmin = huge(rmin)
+ rmax = 0.
+ !$omp parallel do default(none) shared(npart,xyzh,xyz_star) private(i,r) &
+ !$omp reduction(min:rmin) reduction(max:rmax)
+ do i=1,npart
+    if (isdead_or_accreted(xyzh(4,i))) cycle
+    r = norm2(xyzh(1:3,i)-xyz_star)
+    rmin = min(rmin,r)
+    rmax = max(rmax,r)
+ enddo
+ !$omp end parallel do
+ if (rmax <= rmin .or. rmin <= 0.) return
+
+ dlogr = log(rmax/rmin)/nbins
+ rsum  = 0.
+ tsum  = 0.
+ tlsum = 0.
+ nbin  = 0
+ !$omp parallel do default(none) shared(npart,xyzh,xyz_star,tau,tau_lucy,rmin,dlogr) &
+ !$omp private(i,k,r) reduction(+:rsum,tsum,tlsum,nbin)
+ do i=1,npart
+    if (isdead_or_accreted(xyzh(4,i))) cycle
+    if (ieee_is_nan(tau(i)) .or. ieee_is_nan(tau_lucy(i))) cycle
+    r = norm2(xyzh(1:3,i)-xyz_star)
+    k = min(int(log(r/rmin)/dlogr)+1,nbins)
+    rsum(k)  = rsum(k)  + r
+    tsum(k)  = tsum(k)  + tau(i)
+    tlsum(k) = tlsum(k) + tau_lucy(i)
+    nbin(k)  = nbin(k)  + 1
+ enddo
+ !$omp end parallel do
+
+ n = count(nbin > 0)
+ if (n < 2) return
+ if (allocated(rtau)) deallocate(rtau)
+ allocate(rtau(3,n))
+ rtau(1,:) = pack(rsum, nbin > 0)/pack(nbin,nbin > 0)*udist
+ rtau(2,:) = pack(tlsum,nbin > 0)/pack(nbin,nbin > 0)
+ rtau(3,:) = pack(tsum, nbin > 0)/pack(nbin,nbin > 0)
+ rtau_is_average = .true.
+
+end subroutine update_tau_profile
 
 end module ptmass_radiation

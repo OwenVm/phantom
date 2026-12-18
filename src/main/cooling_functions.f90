@@ -45,7 +45,9 @@ module cooling_functions
            cooling_dust_collision, &
            cooling_radiative_relaxation, &
            cooling_H2, &
-           cooling_CO_rot_new, cooling_H2O_rot_new, cooling_H2O_vib_new, cooling_H2_vib_new, &
+           cooling_CO_rot_new, cooling_H2_vib_new, &
+           cooling_neu_H2O_rot, cooling_neu_H2O_vib, cooling_neu_CO_rot, cooling_neu_CO_vib, &
+           cooling_neu_H2_rot, cooling_neu_H2_vib, &
            heating_friction_new, heating_photoelectric_new, &
            heating_dustgas_new, heating_cosmicrays_new, &
            testing_cooling_functions, &
@@ -56,6 +58,7 @@ module cooling_functions
   real, parameter  :: xH = 0.7, xHe = 0.28 !assumed H and He mass fractions
   real, parameter  :: amin_MRN = 5.e-7, amax_MRN = 2.5e-5, rhos_MRN = 3.3, x_elec = 3.e-4
   real, parameter  :: Tmin_NK93 = 100., Tmax_NK93 = 4000.
+  real, parameter  :: logT_NK93(6) = log10([Tmin_NK93, 200., 400., 1000., 2000., Tmax_NK93])
   real, allocatable :: heat_tab_Td(:), heat_tab_rate(:), heat_tab_T(:)
   real, parameter   :: heat_dTfrac = 0.05   ! heating switched off between T_hs and (1+heat_dTfrac)*T_hs
 
@@ -312,25 +315,25 @@ end subroutine cooling_CO_rot_new
 !  Neufeld & Kaufman (1993) tables
 !+
 !-----------------------------------------------------------------------
-subroutine interp_weights_NK93(T, Ntilde, logN_min, nN, i, j, wT, w)
+subroutine interp_weights_NK93(T, Ntilde, logT_tab, logN_min, dlogN, nN, i, j, wT, w)
 
- real,    intent(in)  :: T, Ntilde, logN_min
+ real,    intent(in)  :: T, Ntilde, logT_tab(:), logN_min, dlogN
  integer, intent(in)  :: nN
  integer, intent(out) :: i, j
  real,    intent(out) :: wT, w(2,2)
- integer, parameter   :: nT = 6
- real,    parameter   :: logT_tab(nT) = log10([Tmin_NK93, 200., 400., 1000., 2000., Tmax_NK93])
+ integer              :: nT
  real                 :: x, y, wN
 
- x = log10(min(max(T, Tmin_NK93), Tmax_NK93))
+ nT = size(logT_tab)
+ x = min(max(log10(T), logT_tab(1)), logT_tab(nT))
  i = 1
  do while (i < nT-1 .and. x > logT_tab(i+1))
     i = i+1
  enddo
  wT = (x-logT_tab(i))/(logT_tab(i+1)-logT_tab(i))
- y  = min(log10(max(Ntilde, 10.**logN_min)), logN_min+real(nN-1))
- j  = min(int(y-logN_min)+1, nN-1)
- wN = y-(logN_min+real(j-1))
+ y  = min(log10(max(Ntilde, 10.**logN_min)), logN_min+dlogN*real(nN-1))
+ j  = min(int((y-logN_min)/dlogN)+1, nN-1)
+ wN = (y-(logN_min+dlogN*real(j-1)))/dlogN
  w(:,1) = [1.-wT, wT]*(1.-wN)
  w(:,2) = [1.-wT, wT]*wN
 
@@ -338,28 +341,29 @@ end subroutine interp_weights_NK93
 
 !-----------------------------------------------------------------------
 !+
-!  Neufeld & Kaufman (1993): H2 and H2O number densities (cm^-3)
+!  Neufeld & Kaufman (1993): number densities (cm^-3) of H2 and of the
+!  coolant M, n(M) = abun*n(H2), and Ntilde(M) (Eq. 4, cm^-2 per km/s)
 !+
 !-----------------------------------------------------------------------
-subroutine densities_H2O_NK93(rho_cgs, divv_cgs, nH2, nH2O, Ntilde)
+subroutine densities_NK93(rho_cgs, divv_cgs, abun, nH2, nM, Ntilde)
 
  use physcon, only:mass_proton_cgs
 
- real, intent(in)  :: rho_cgs, divv_cgs   
- real, intent(out) :: nH2, nH2O, Ntilde
- real, parameter   :: Ntilde_max = 1.e20  
+ real, intent(in)  :: rho_cgs, divv_cgs, abun
+ real, intent(out) :: nH2, nM, Ntilde
+ real, parameter   :: Ntilde_max = 1.e20
  real              :: dvdz
 
  nH2  = 0.5*rho_cgs/(1.4*mass_proton_cgs)
- nH2O = H2O_abun*nH2
- dvdz = 1.e-5*abs(divv_cgs)               
- if (nH2O < Ntilde_max*dvdz) then
-    Ntilde = nH2O/dvdz
+ nM   = abun*nH2
+ dvdz = 1.e-5*abs(divv_cgs)
+ if (nM < Ntilde_max*dvdz) then
+    Ntilde = nM/dvdz
  else
-    Ntilde = Ntilde_max                    
+    Ntilde = Ntilde_max
  endif
 
-end subroutine densities_H2O_NK93
+end subroutine densities_NK93
 
 !-----------------------------------------------------------------------
 !+
@@ -412,7 +416,7 @@ real function rate_H2O_rot_NK93(T, nH2, Ntilde)
  real    :: wT, w(2,2), logL0, logLTE, n12, alpha, r
  integer :: i, j
 
- call interp_weights_NK93(T, Ntilde, logN_min, nN, i, j, wT, w)
+ call interp_weights_NK93(T, Ntilde, logT_NK93, logN_min, 1., nN, i, j, wT, w)
  logL0  = -((1.-wT)*mlogL0(i) + wT*mlogL0(i+1))
  logLTE = -sum(w*mlogLTE(i:i+1,j:j+1))
  n12    = 10.**sum(w*logn12(i:i+1,j:j+1))
@@ -447,7 +451,7 @@ real function rate_H2O_vib_NK93(T, nH2, Ntilde)
  real    :: Tc, wT, w(2,2), L0, LLTE
  integer :: i, j
 
- call interp_weights_NK93(T, Ntilde, logN_min, nN, i, j, wT, w)
+ call interp_weights_NK93(T, Ntilde, logT_NK93, logN_min, 1., nN, i, j, wT, w)
  Tc   = min(max(T, Tmin_NK93), Tmax_NK93)
  L0   = 1.03e-26*Tc*exp(-47.5/Tc**(1./3.) - 2325./Tc)
  LLTE = 10.**(-sum(w*mlogLTE(i:i+1,j:j+1)))*exp(-2325./Tc)
@@ -460,7 +464,7 @@ end function rate_H2O_vib_NK93
 !  H2O rotational cooling from Neufeld & Kaufman (1993)
 !+
 !-----------------------------------------------------------------------
-subroutine cooling_H2O_rot_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
+subroutine cooling_neu_H2O_rot(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
 
  real, intent(in)  :: T, rho_cgs, divv_cgs   ! divv in s^-1
  real, intent(out) :: Q_cgs, dlnQ_dlnT
@@ -470,7 +474,7 @@ subroutine cooling_H2O_rot_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
  dlnQ_dlnT = 0.
  if (T < Tmin_NK93) return
 
- call densities_H2O_NK93(rho_cgs, divv_cgs, nH2, nH2O, Ntilde)
+ call densities_NK93(rho_cgs, divv_cgs, H2O_abun, nH2, nH2O, Ntilde)
  L     = rate_H2O_rot_NK93(T, nH2, Ntilde)
  Q_cgs = -L*nH2*nH2O/rho_cgs
  if (T <= Tmax_NK93) then
@@ -480,14 +484,14 @@ subroutine cooling_H2O_rot_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
     dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
  endif
 
-end subroutine cooling_H2O_rot_new
+end subroutine cooling_neu_H2O_rot
 
 !-----------------------------------------------------------------------
 !+
 !  H2O vibrational cooling from Neufeld & Kaufman (1993)
 !+
 !-----------------------------------------------------------------------
-subroutine cooling_H2O_vib_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
+subroutine cooling_neu_H2O_vib(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
 
  real, intent(in)  :: T, rho_cgs, divv_cgs   ! divv in s^-1
  real, intent(out) :: Q_cgs, dlnQ_dlnT
@@ -497,7 +501,7 @@ subroutine cooling_H2O_vib_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
  dlnQ_dlnT = 0.
  if (T < Tmin_NK93) return
 
- call densities_H2O_NK93(rho_cgs, divv_cgs, nH2, nH2O, Ntilde)
+ call densities_NK93(rho_cgs, divv_cgs, H2O_abun, nH2, nH2O, Ntilde)
  L     = rate_H2O_vib_NK93(T, nH2, Ntilde)
  Q_cgs = -L*nH2*nH2O/rho_cgs
  if (T <= Tmax_NK93) then
@@ -507,7 +511,273 @@ subroutine cooling_H2O_vib_new(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
     dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
  endif
 
-end subroutine cooling_H2O_vib_new
+end subroutine cooling_neu_H2O_vib
+
+!-----------------------------------------------------------------------
+!+
+!  CO rotational cooling rate coefficient L (erg cm^3 s^-1)
+!  from Neufeld & Kaufman (1993, ApJ 418, 263), Eq. 5 and Table 3
+!+
+!-----------------------------------------------------------------------
+real function rate_CO_rot_NK93(T, nH2, Ntilde)
+
+ real, intent(in) :: T, nH2, Ntilde
+ integer, parameter :: nT = 6, nN = 11
+ real, parameter :: logN_min = 14., dlogN = 0.5
+ real, parameter :: logT_tab(nT) = log10([100., 300., 600., 1000., 1500., 2000.])
+ real, parameter :: mlogL0(nT) = [23.88, 23.40, 23.07, 22.81, 22.61, 22.47]
+
+ real, parameter :: mlogLTE(nT,nN) = reshape([ &
+      18.81, 17.82, 17.23, 16.82, 16.52, 16.33, &
+      18.81, 17.82, 17.23, 16.82, 16.52, 16.33, &
+      18.83, 17.83, 17.24, 16.82, 16.52, 16.33, &
+      18.87, 17.84, 17.24, 16.83, 16.52, 16.33, &
+      18.96, 17.88, 17.26, 16.84, 16.53, 16.33, &
+      19.14, 17.98, 17.32, 16.88, 16.56, 16.35, &
+      19.40, 18.15, 17.44, 16.96, 16.62, 16.40, &
+      19.71, 18.41, 17.65, 17.13, 16.76, 16.52, &
+      20.07, 18.72, 17.93, 17.38, 16.98, 16.72, &
+      20.45, 19.07, 18.26, 17.69, 17.27, 17.00, &
+      20.85, 19.45, 18.62, 18.03, 17.61, 17.33], [nT,nN])
+
+ real, parameter :: logn12(nT,nN) = reshape([ &
+      4.43, 4.95, 5.25, 5.43, 5.57, 5.68, &
+      4.42, 4.95, 5.24, 5.43, 5.57, 5.68, &
+      4.38, 4.93, 5.23, 5.42, 5.57, 5.68, &
+      4.24, 4.88, 5.20, 5.42, 5.56, 5.68, &
+      4.01, 4.75, 5.13, 5.36, 5.54, 5.65, &
+      3.64, 4.50, 4.95, 5.24, 5.44, 5.58, &
+      3.21, 4.12, 4.65, 5.00, 5.25, 5.41, &
+      2.72, 3.67, 4.25, 4.63, 4.92, 5.13, &
+      2.22, 3.20, 3.77, 4.18, 4.51, 4.73, &
+      1.73, 2.69, 3.29, 3.70, 4.03, 4.26, &
+      1.23, 2.20, 2.79, 3.20, 3.54, 3.78], [nT,nN])
+
+ real, parameter :: alpha_tab(nT,nN) = reshape([ &
+      0.39, 0.38, 0.38, 0.37, 0.36, 0.35, &
+      0.38, 0.38, 0.38, 0.37, 0.36, 0.35, &
+      0.37, 0.37, 0.37, 0.37, 0.36, 0.35, &
+      0.36, 0.36, 0.36, 0.36, 0.35, 0.34, &
+      0.36, 0.35, 0.35, 0.35, 0.34, 0.33, &
+      0.38, 0.35, 0.34, 0.34, 0.33, 0.32, &
+      0.41, 0.37, 0.35, 0.33, 0.32, 0.31, &
+      0.44, 0.40, 0.37, 0.35, 0.32, 0.31, &
+      0.47, 0.43, 0.40, 0.38, 0.35, 0.33, &
+      0.49, 0.46, 0.43, 0.41, 0.38, 0.36, &
+      0.51, 0.48, 0.46, 0.44, 0.41, 0.39], [nT,nN])
+ real    :: wT, w(2,2), logL0, logLTE, n12, alpha, r
+ integer :: i, j
+
+ call interp_weights_NK93(T, Ntilde, logT_tab, logN_min, dlogN, nN, i, j, wT, w)
+ logL0  = -((1.-wT)*mlogL0(i) + wT*mlogL0(i+1))
+ logLTE = -sum(w*mlogLTE(i:i+1,j:j+1))
+ n12    = 10.**sum(w*logn12(i:i+1,j:j+1))
+ alpha  = sum(w*alpha_tab(i:i+1,j:j+1))
+
+ r = 10.**(logL0-logLTE)
+ rate_CO_rot_NK93 = 10.**logL0/(1. + nH2*r + (nH2/n12)**alpha*(1.-n12*r))
+
+end function rate_CO_rot_NK93
+
+!-----------------------------------------------------------------------
+!+
+!  CO vibrational cooling rate coefficient L (erg cm^3 s^-1)
+!  from Neufeld & Kaufman (1993, ApJ 418, 263), Eq. 5 (first two terms)
+!  and Table 5
+!+
+!-----------------------------------------------------------------------
+real function rate_CO_vib_NK93(T, nH2, Ntilde)
+
+ real, intent(in) :: T, nH2, Ntilde
+ integer, parameter :: nT = 6, nN = 8
+ real, parameter :: logN_min = 13.
+
+ real, parameter :: mlogLTE(nT,nN) = reshape([ &
+      10.83, 10.82, 10.82, 10.80, 10.77, 10.79, &
+      10.84, 10.83, 10.82, 10.80, 10.77, 10.79, &
+      10.88, 10.86, 10.84, 10.81, 10.77, 10.80, &
+      11.20, 11.11, 11.03, 10.92, 10.82, 10.82, &
+      11.99, 11.86, 11.73, 11.42, 11.17, 11.04, &
+      12.89, 12.77, 12.61, 12.18, 11.95, 11.75, &
+      13.82, 13.70, 13.44, 13.03, 12.63, 12.31, &
+      14.76, 14.65, 14.30, 13.93, 13.46, 13.09], [nT,nN])
+ real    :: Tc, wT, w(2,2), L0, LLTE
+ integer :: i, j
+
+ call interp_weights_NK93(T, Ntilde, logT_NK93, logN_min, 1., nN, i, j, wT, w)
+ Tc   = min(max(T, Tmin_NK93), Tmax_NK93)
+ L0   = 1.83e-26*Tc*exp(-68.0/Tc**(1./3.) - 3080./Tc)
+ LLTE = 10.**(-sum(w*mlogLTE(i:i+1,j:j+1)))*exp(-3080./Tc)
+ rate_CO_vib_NK93 = L0/(1. + nH2*L0/LLTE)
+
+end function rate_CO_vib_NK93
+
+!-----------------------------------------------------------------------
+!+
+!  H2 rotational cooling rate coefficient L (erg cm^3 s^-1)
+!  from Neufeld & Kaufman (1993, ApJ 418, 263), Eq. 5 and Table 4
+!+
+!-----------------------------------------------------------------------
+real function rate_H2_rot_NK93(T, nH2)
+
+ real, intent(in) :: T, nH2
+ integer, parameter :: nT = 17
+ real, parameter :: logT_min = 2., dlogT = 0.1
+ real, parameter :: mlogL0(nT) = [26.97, 26.51, 26.11, 25.75, 25.42, 25.12, 24.87, 24.64, 24.43, &
+                                  24.24, 24.06, 23.87, 23.52, 23.28, 23.01, 22.70, 22.35]
+ real, parameter :: mlogLTE(nT) = [25.39, 24.79, 24.25, 23.77, 23.34, 22.93, 22.53, 22.13, 21.75, &
+                                   21.38, 21.03, 20.68, 20.35, 20.03, 19.72, 19.43, 19.16]
+ real, parameter :: logn12(nT) = [1.38, 1.30, 1.23, 1.16, 1.12, 1.08, 1.08, 1.14, 1.24, &
+                                  1.32, 1.75, 2.27, 2.21, 2.28, 2.34, 2.35, 2.30]
+ real, parameter :: alpha_tab(nT) = [0.75, 0.67, 0.58, 0.48, 0.42, 0.39, 0.40, 0.42, 0.43, &
+                                     0.44, 0.44, 0.55, 0.61, 0.59, 0.56, 0.57, 0.59]
+ real    :: x, w(2), logL0, logLTE, n12, alpha, r
+ integer :: i
+
+ x = (min(max(log10(T), logT_min), logT_min+dlogT*real(nT-1)) - logT_min)/dlogT
+ i = min(int(x)+1, nT-1)
+ w = [real(i)-x, x-real(i-1)]
+ logL0  = -sum(w*mlogL0(i:i+1))
+ logLTE = -sum(w*mlogLTE(i:i+1))
+ n12    = 10.**sum(w*logn12(i:i+1))
+ alpha  = sum(w*alpha_tab(i:i+1))
+
+ r = 10.**(logL0-logLTE)
+ rate_H2_rot_NK93 = 10.**logL0/(1. + nH2*r + (nH2/n12)**alpha*(1.-n12*r))
+
+end function rate_H2_rot_NK93
+
+!-----------------------------------------------------------------------
+!+
+!  H2 vibrational cooling rate coefficient L (erg cm^3 s^-1)
+!  from Neufeld & Kaufman (1993, ApJ 418, 263), Eq. 5 (first two terms)
+!  and Table 5
+!+
+!-----------------------------------------------------------------------
+real function rate_H2_vib_NK93(T, nH2)
+
+ real, intent(in) :: T, nH2
+ real :: Tc, L0, LLTE
+
+ Tc   = min(max(T, Tmin_NK93), Tmax_NK93)
+ L0   = 1.19e-24*sqrt(Tc)*exp(-18100./(Tc+1190.) - 5987./Tc)
+ LLTE = 1.10e-18*exp(-6744./Tc)
+ rate_H2_vib_NK93 = L0/(1. + nH2*L0/LLTE)
+
+end function rate_H2_vib_NK93
+
+!-----------------------------------------------------------------------
+!+
+!  CO rotational cooling from Neufeld & Kaufman (1993)
+!+
+!-----------------------------------------------------------------------
+subroutine cooling_neu_CO_rot(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
+
+ real, intent(in)  :: T, rho_cgs, divv_cgs   ! divv in s^-1
+ real, intent(out) :: Q_cgs, dlnQ_dlnT
+ real, parameter   :: Tmax = 2000.           ! highest T of Table 3
+ real :: nH2, nCO, Ntilde, L, L1, L2, dT
+
+ Q_cgs     = 0.
+ dlnQ_dlnT = 0.
+ if (T < Tmin_NK93) return
+
+ call densities_NK93(rho_cgs, divv_cgs, CO_abun, nH2, nCO, Ntilde)
+ L     = rate_CO_rot_NK93(T, nH2, Ntilde)
+ Q_cgs = -L*nH2*nCO/rho_cgs
+ if (T <= Tmax) then
+    dT = 0.01*T
+    L1 = rate_CO_rot_NK93(T+dT, nH2, Ntilde)
+    L2 = rate_CO_rot_NK93(T-dT, nH2, Ntilde)
+    dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
+ endif
+
+end subroutine cooling_neu_CO_rot
+
+!-----------------------------------------------------------------------
+!+
+!  CO vibrational cooling from Neufeld & Kaufman (1993)
+!+
+!-----------------------------------------------------------------------
+subroutine cooling_neu_CO_vib(T, rho_cgs, divv_cgs, Q_cgs, dlnQ_dlnT)
+
+ real, intent(in)  :: T, rho_cgs, divv_cgs   ! divv in s^-1
+ real, intent(out) :: Q_cgs, dlnQ_dlnT
+ real :: nH2, nCO, Ntilde, L, L1, L2, dT
+
+ Q_cgs     = 0.
+ dlnQ_dlnT = 0.
+ if (T < Tmin_NK93) return
+
+ call densities_NK93(rho_cgs, divv_cgs, CO_abun, nH2, nCO, Ntilde)
+ L     = rate_CO_vib_NK93(T, nH2, Ntilde)
+ Q_cgs = -L*nH2*nCO/rho_cgs
+ if (T <= Tmax_NK93) then
+    dT = 0.01*T
+    L1 = rate_CO_vib_NK93(T+dT, nH2, Ntilde)
+    L2 = rate_CO_vib_NK93(T-dT, nH2, Ntilde)
+    dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
+ endif
+
+end subroutine cooling_neu_CO_vib
+
+!-----------------------------------------------------------------------
+!+
+!  H2 rotational cooling from Neufeld & Kaufman (1993)
+!+
+!-----------------------------------------------------------------------
+subroutine cooling_neu_H2_rot(T, rho_cgs, Q_cgs, dlnQ_dlnT)
+
+ use physcon, only:mass_proton_cgs
+
+ real, intent(in)  :: T, rho_cgs
+ real, intent(out) :: Q_cgs, dlnQ_dlnT
+ real :: nH2, L, L1, L2, dT
+
+ Q_cgs     = 0.
+ dlnQ_dlnT = 0.
+ if (T < Tmin_NK93) return
+
+ nH2   = 0.5*rho_cgs/(1.4*mass_proton_cgs)
+ L     = rate_H2_rot_NK93(T, nH2)
+ Q_cgs = -L*nH2**2/rho_cgs
+ if (T <= Tmax_NK93) then
+    dT = 0.01*T
+    L1 = rate_H2_rot_NK93(T+dT, nH2)
+    L2 = rate_H2_rot_NK93(T-dT, nH2)
+    dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
+ endif
+
+end subroutine cooling_neu_H2_rot
+
+!-----------------------------------------------------------------------
+!+
+!  H2 vibrational cooling from Neufeld & Kaufman (1993)
+!+
+!-----------------------------------------------------------------------
+subroutine cooling_neu_H2_vib(T, rho_cgs, Q_cgs, dlnQ_dlnT)
+
+ use physcon, only:mass_proton_cgs
+
+ real, intent(in)  :: T, rho_cgs
+ real, intent(out) :: Q_cgs, dlnQ_dlnT
+ real :: nH2, L, L1, L2, dT
+
+ Q_cgs     = 0.
+ dlnQ_dlnT = 0.
+ if (T < Tmin_NK93) return
+
+ nH2   = 0.5*rho_cgs/(1.4*mass_proton_cgs)
+ L     = rate_H2_vib_NK93(T, nH2)
+ Q_cgs = -L*nH2**2/rho_cgs
+ if (T <= Tmax_NK93) then
+    dT = 0.01*T
+    L1 = rate_H2_vib_NK93(T+dT, nH2)
+    L2 = rate_H2_vib_NK93(T-dT, nH2)
+    dlnQ_dlnT = T*(L1-L2)/(2.*dT*L)
+ endif
+
+end subroutine cooling_neu_H2_vib
 
 !-----------------------------------------------------------------------
 !+

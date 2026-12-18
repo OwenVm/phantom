@@ -31,11 +31,15 @@ module cooling_solver
 !   - H2_vib_cooling : *H2 vibrational cooling, Decin et al. 2006 (1=on/0=off)*
 !   - heat_inner     : *heating cancelling the cooling of the initial atmosphere (1=on/0=off)*
 !   - H2O_abun       : *H2O abundance n_H2O/n_H2 for H2O cooling*
-!   - H2O_cooling    : *H2O rotational line cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
-!   - H2O_vib_cooling : *H2O vibrational line cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
 !   - high_temp      : *radiative cooling for high temperatures (1=on/0=off)*
 !   - icool_method   : *integration method (0=implicit, 1=explicit, 2=exact solution)*
 !   - lambda_shock   : *Cooling rate parameter for analytic shock solution*
+!   - neu_CO_rot     : *CO rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
+!   - neu_CO_vib     : *CO vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
+!   - neu_H2O_rot    : *H2O rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
+!   - neu_H2O_vib    : *H2O vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
+!   - neu_H2_rot     : *H2 rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
+!   - neu_H2_vib     : *H2 vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)*
 !   - photoe_heating : *photoelectric heating, unattenuated, Decin et al. 2006 (1=on/0=off)*
 !   - relax_bowen    : *Bowen (diffusive) relaxation (1=on/0=off)*
 !   - relax_stefan   : *radiative relaxation (1=on/0=off)*
@@ -51,8 +55,10 @@ module cooling_solver
  implicit none
  character(len=*), parameter :: label = 'cooling_library'
  integer, public :: excitation_HI = 0, relax_Bowen = 0, dust_collision = 0, &
-                    relax_Stefan = 0, shock_problem = 0, CO_cooling = 0, H2O_cooling = 0, &
-                    H2O_vib_cooling = 0
+                    relax_Stefan = 0, shock_problem = 0, CO_cooling = 0
+ ! rotational & vibrational cooling by H2O, CO and H2 (Neufeld & Kaufman 1993)
+ integer, public :: neu_H2O_rot = 0, neu_H2O_vib = 0, neu_CO_rot = 0, neu_CO_vib = 0, &
+                    neu_H2_rot = 0, neu_H2_vib = 0
  integer, public :: icool_method  = 0, high_temp = 0
  ! dust heating, cosmic ray heating & H2 vibrational cooling (Decin et al. 2006)
  integer, public :: friction_heating = 0, photoelectric_heating = 0, dustgas_heating = 0, &
@@ -100,7 +106,8 @@ subroutine init_cooling_solver(ierr)
     call warning(label,'heat_inner with exact cooling solver: use icool_method=0')
  !if no cooling flag activated, disable cooling
  if ( (excitation_HI+relax_Bowen+dust_collision+relax_Stefan+shock_problem+high_temp+CO_cooling &
-       +H2O_cooling+H2O_vib_cooling+friction_heating+photoelectric_heating+dustgas_heating+cosmicray_heating &
+       +neu_H2O_rot+neu_H2O_vib+neu_CO_rot+neu_CO_vib+neu_H2_rot+neu_H2_vib &
+       +friction_heating+photoelectric_heating+dustgas_heating+cosmicray_heating &
        +H2_vib_cooling+heat_inner) == 0) then
     print *,'ERROR: no cooling prescription activated'
     ierr = 2
@@ -363,7 +370,8 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
  use cooling_functions, only:cooling_neutral_hydrogen,&
      cooling_Bowen_relaxation,cooling_dust_collision,&
      cooling_radiative_relaxation,piecewise_law, &
-     cooling_high_temp,testing_cooling_functions,cooling_CO_rot_new,cooling_H2O_rot_new,cooling_H2O_vib_new,&
+     cooling_high_temp,testing_cooling_functions,cooling_CO_rot_new,&
+     cooling_neu_H2O_rot,cooling_neu_H2O_vib,cooling_neu_CO_rot,cooling_neu_CO_vib,cooling_neu_H2_rot,cooling_neu_H2_vib,&
      heating_friction_new,heating_photoelectric_new,heating_dustgas_new,&
      heating_cosmicrays_new,cooling_H2_vib_new,heating_inner
 
@@ -381,6 +389,8 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
  real :: Q_fric, Q_pe, Q_dg, Q_cr, Q_H2vib
  real :: dlnQ_fric, dlnQ_pe, dlnQ_dg, dlnQ_cr, dlnQ_H2vib
  real :: Q_inner, dlnQ_inner
+ real :: Q_neuCOrot, Q_neuCOvib, Q_neuH2rot, Q_neuH2vib
+ real :: dlnQ_neuCOrot, dlnQ_neuCOvib, dlnQ_neuH2rot, dlnQ_neuH2vib
  real :: rho_cgs, ndens, divv_cgs
 
  rho_cgs = rho*unit_density
@@ -404,6 +414,10 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
  Q_dg              = 0.
  Q_cr              = 0.
  Q_H2vib           = 0.
+ Q_neuCOrot        = 0.
+ Q_neuCOvib        = 0.
+ Q_neuH2rot        = 0.
+ Q_neuH2vib        = 0.
 
  dlnQ_H0           = 0.
  dlnQ_inner        = 0.
@@ -421,6 +435,10 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
  dlnQ_dg           = 0.
  dlnQ_cr           = 0.
  dlnQ_H2vib        = 0.
+ dlnQ_neuCOrot     = 0.
+ dlnQ_neuCOvib     = 0.
+ dlnQ_neuH2rot     = 0.
+ dlnQ_neuH2vib     = 0.
 
  if (excitation_HI      == 1) call cooling_neutral_hydrogen(T, rho_cgs, Q_H0, dlnQ_H0)
 
@@ -428,8 +446,12 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
 
  if (CO_cooling == 1 .and. present(divv)) call cooling_CO_rot_new(T, rho_cgs, divv_cgs, Q_CO, dlnQ_CO)
 
- if (H2O_cooling     == 1 .and. present(divv)) call cooling_H2O_rot_new(T, rho_cgs, divv_cgs, Q_H2O, dlnQ_H2O)
- if (H2O_vib_cooling == 1 .and. present(divv)) call cooling_H2O_vib_new(T, rho_cgs, divv_cgs, Q_H2Ovib, dlnQ_H2Ovib)
+ if (neu_H2O_rot == 1 .and. present(divv)) call cooling_neu_H2O_rot(T, rho_cgs, divv_cgs, Q_H2O, dlnQ_H2O)
+ if (neu_H2O_vib == 1 .and. present(divv)) call cooling_neu_H2O_vib(T, rho_cgs, divv_cgs, Q_H2Ovib, dlnQ_H2Ovib)
+ if (neu_CO_rot  == 1 .and. present(divv)) call cooling_neu_CO_rot(T, rho_cgs, divv_cgs, Q_neuCOrot, dlnQ_neuCOrot)
+ if (neu_CO_vib  == 1 .and. present(divv)) call cooling_neu_CO_vib(T, rho_cgs, divv_cgs, Q_neuCOvib, dlnQ_neuCOvib)
+ if (neu_H2_rot  == 1) call cooling_neu_H2_rot(T, rho_cgs, Q_neuH2rot, dlnQ_neuH2rot)
+ if (neu_H2_vib  == 1) call cooling_neu_H2_vib(T, rho_cgs, Q_neuH2vib, dlnQ_neuH2vib)
 
  if (dust_collision == 1 .and. K2 > 0.) call cooling_dust_collision(T, Teq, rho_cgs, K2, &
                                                         mu, Q_col_dust, dlnQ_col_dust)
@@ -452,7 +474,8 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
  if (heat_inner            == 1) call heating_inner(T, Teq, Q_inner, dlnQ_inner)
 
  Q_cgs = Q_H0 + Q_relax_Bowen + Q_col_dust + Q_relax_Stefan + Q_molec + Q_shock + Q_hightemp + Q_CO &
-       + Q_H2O + Q_H2Ovib + Q_fric + Q_pe + Q_dg + Q_cr + Q_H2vib + Q_inner
+       + Q_H2O + Q_H2Ovib + Q_fric + Q_pe + Q_dg + Q_cr + Q_H2vib + Q_inner &
+       + Q_neuCOrot + Q_neuCOvib + Q_neuH2rot + Q_neuH2vib
 
  if (Q_cgs == 0.) then
     dlnQ_dlnT = 0.
@@ -462,7 +485,9 @@ subroutine calc_cooling_rate(Q, dlnQ_dlnT, rho, T, Teq, mu, gamma, K2, kappa, di
    + Q_hightemp*dlnQ_hightemp &
                + Q_CO*dlnQ_CO + Q_H2O*dlnQ_H2O + Q_H2Ovib*dlnQ_H2Ovib &
                + Q_fric*dlnQ_fric + Q_pe*dlnQ_pe + Q_dg*dlnQ_dg + Q_cr*dlnQ_cr &
-               + Q_H2vib*dlnQ_H2vib + Q_inner*dlnQ_inner) / Q_cgs
+               + Q_H2vib*dlnQ_H2vib + Q_inner*dlnQ_inner &
+               + Q_neuCOrot*dlnQ_neuCOrot + Q_neuCOvib*dlnQ_neuCOvib &
+               + Q_neuH2rot*dlnQ_neuH2rot + Q_neuH2vib*dlnQ_neuH2vib) / Q_cgs
  endif
 
  !limit exponent to prevent overflow
@@ -614,10 +639,15 @@ subroutine write_options_cooling_solver(iunit)
  call write_inopt(shock_problem,'shock_problem','piecewise formulation for analytic shock solution (1=on/0=off)',iunit)
  call write_inopt(high_temp,'high_temp','radiative cooling for high temperatures (1=on/0=off)',iunit)
  call write_inopt(CO_cooling,'CO_cooling','CO rotational line cooling (1=on/0=off)',iunit)
- if (CO_cooling == 1) call write_inopt(CO_abun,'CO_abun','CO abundance n_CO/n_H2 for CO cooling',iunit)
- call write_inopt(H2O_cooling,'H2O_cooling','H2O rotational line cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
- call write_inopt(H2O_vib_cooling,'H2O_vib_cooling','H2O vibrational line cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
- if ((H2O_cooling+H2O_vib_cooling) > 0) &
+ call write_inopt(neu_H2O_rot,'neu_H2O_rot','H2O rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ call write_inopt(neu_H2O_vib,'neu_H2O_vib','H2O vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ call write_inopt(neu_CO_rot,'neu_CO_rot','CO rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ call write_inopt(neu_CO_vib,'neu_CO_vib','CO vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ call write_inopt(neu_H2_rot,'neu_H2_rot','H2 rotational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ call write_inopt(neu_H2_vib,'neu_H2_vib','H2 vibrational cooling, Neufeld & Kaufman 1993 (1=on/0=off)',iunit)
+ if ((CO_cooling+neu_CO_rot+neu_CO_vib) > 0) &
+    call write_inopt(CO_abun,'CO_abun','CO abundance n_CO/n_H2 for CO cooling',iunit)
+ if ((neu_H2O_rot+neu_H2O_vib) > 0) &
     call write_inopt(H2O_abun,'H2O_abun','H2O abundance n_H2O/n_H2 for H2O cooling',iunit)
  if (shock_problem == 1) then
     call write_inopt(lambda_shock_cgs,'lambda_shock','Cooling rate parameter for analytic shock solution',iunit)
@@ -655,10 +685,15 @@ subroutine read_options_cooling_solver(db,nerr)
  call read_inopt(shock_problem,'shock_problem',db,errcount=nerr,min=0,max=1)
  call read_inopt(high_temp,'high_temp',db,errcount=nerr,min=0,max=1,default=high_temp)
  call read_inopt(CO_cooling,'CO_cooling',db,errcount=nerr,min=0,max=1,default=CO_cooling)
- if (CO_cooling == 1) call read_inopt(CO_abun,'CO_abun',db,errcount=nerr,min=0.,default=CO_abun)
- call read_inopt(H2O_cooling,'H2O_cooling',db,errcount=nerr,min=0,max=1,default=H2O_cooling)
- call read_inopt(H2O_vib_cooling,'H2O_vib_cooling',db,errcount=nerr,min=0,max=1,default=H2O_vib_cooling)
- if ((H2O_cooling+H2O_vib_cooling) > 0) &
+ call read_inopt(neu_H2O_rot,'neu_H2O_rot',db,errcount=nerr,min=0,max=1,default=neu_H2O_rot)
+ call read_inopt(neu_H2O_vib,'neu_H2O_vib',db,errcount=nerr,min=0,max=1,default=neu_H2O_vib)
+ call read_inopt(neu_CO_rot,'neu_CO_rot',db,errcount=nerr,min=0,max=1,default=neu_CO_rot)
+ call read_inopt(neu_CO_vib,'neu_CO_vib',db,errcount=nerr,min=0,max=1,default=neu_CO_vib)
+ call read_inopt(neu_H2_rot,'neu_H2_rot',db,errcount=nerr,min=0,max=1,default=neu_H2_rot)
+ call read_inopt(neu_H2_vib,'neu_H2_vib',db,errcount=nerr,min=0,max=1,default=neu_H2_vib)
+ if ((CO_cooling+neu_CO_rot+neu_CO_vib) > 0) &
+    call read_inopt(CO_abun,'CO_abun',db,errcount=nerr,min=0.,default=CO_abun)
+ if ((neu_H2O_rot+neu_H2O_vib) > 0) &
     call read_inopt(H2O_abun,'H2O_abun',db,errcount=nerr,min=0.,default=H2O_abun)
  if (shock_problem == 1) then
     call read_inopt(lambda_shock_cgs,'lambda_shock',db,errcount=nerr,min=0.)
